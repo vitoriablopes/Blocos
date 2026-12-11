@@ -680,7 +680,7 @@ function hardDelete(id) {
 /* ---------- backup ---------- */
 const BLOB_ANY = /(?:\.?\/)?_blob\/[\w.-]+/g;
 async function backupZip() {
-  if (!window.JSZip) throw new Error('Não consegui carregar o gerador de .zip.');
+  await loadZip();
   const pages = Store.all(); const json = JSON.stringify({ app: 'bloco', version: 1, exportedAt: new Date().toISOString(), pages });
   const zip = new JSZip(); zip.file('bloco.json', json);
   const refs = [...new Set(json.match(BLOB_ANY) || [])]; let miss = 0;
@@ -689,7 +689,7 @@ async function backupZip() {
   return zip.generateAsync({ type: 'blob' });
 }
 async function restoreZipData(f) {
-  if (!window.JSZip) throw new Error('Não consegui carregar o leitor de .zip.');
+  await loadZip();
   const zip = await JSZip.loadAsync(f); const jf = zip.file('bloco.json'); if (!jf) throw new Error('Esse .zip não é um backup do Bloco.');
   let json = await jf.async('string');
   const files = []; zip.folder('arquivos').forEach((name, e) => { if (!e.dir) files.push([name, e]); });
@@ -834,4 +834,6 @@ bindUI();
 renderSidebar();
 loadCaps();
 Store.start();
+// palavras-chave dos ícones (só a busca usa) chegam quando o app estiver parado
+(window.requestIdleCallback || ((f) => setTimeout(f, 3000)))(() => loadIconTags().catch(() => { }), { timeout: 6000 });
 setupDesktop();

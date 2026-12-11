@@ -56,6 +56,14 @@ function coverCss(c) {
 }
 /* ícones do Notion (icons/nome_cor) viram um emoji parecido; imagens externas viram a inicial */
 const NICON = { briefcase: '💼', cloudy: '☁️', cloud: '☁️', book: '📖', 'book-closed': '📕', bookmark: '🔖', calendar: '📅', checkmark: '✔️', check: '✔️', 'checkmark-square': '☑️', clock: '🕒', document: '📄', 'document-text': '📄', folder: '📁', heart: '❤️', home: '🏠', house: '🏠', lightbulb: '💡', 'light-bulb': '💡', 'lock-keyhole': '🔒', lock: '🔒', star: '⭐', rocket: '🚀', target: '🎯', flag: '🚩', graduate: '🎓', 'graduation-cap': '🎓', pencil: '✏️', pen: '🖊️', music: '🎵', camera: '📷', chart: '📊', 'chart-line': '📈', money: '💰', coin: '🪙', globe: '🌐', map: '🗺️', airplane: '✈️', person: '👤', people: '👥', user: '👤', users: '👥', gear: '⚙️', settings: '⚙️', bell: '🔔', inbox: '📥', archive: '🗃️', trash: '🗑️', tag: '🏷️', link: '🔗', search: '🔎', sun: '☀️', moon: '🌙', leaf: '🍃', plant: '🌱', fire: '🔥', bolt: '⚡', 'lightning-bolt': '⚡', gift: '🎁', cart: '🛒', 'shopping-cart': '🛒', notebook: '📓', list: '📋', 'list-bullet': '📋', table: '📊', grid: '▦', palette: '🎨', paint: '🎨', brain: '🧠', heart_rate: '💓', dumbbell: '🏋️', 'fork-and-knife': '🍴', coffee: '☕', car: '🚗', bus: '🚌', 'credit-card': '💳', receipt: '🧾', bag: '👜', shirt: '👕', dress: '👗', scissors: '✂️', pin: '📌', 'push-pin': '📌', microphone: '🎤', video: '🎬', film: '🎬', game: '🎮', puzzle: '🧩', science: '🔬', flask: '🧪', calculator: '🧮', computer: '💻', laptop: '💻', phone: '📱', mail: '✉️', envelope: '✉️', chat: '💬', 'chat-bubble': '💬', sparkle: '✨', sparkles: '✨', crown: '👑', trophy: '🏆', medal: '🏅', hourglass: '⏳', alarm: '⏰', compass: '🧭', key: '🔑', shield: '🛡️', water: '💧', 'cloudy-gray': '☁️', circle: '⚪', square: '⬜', triangle: '🔺' };
+/* links que saem de uma página (menções e blocos de link), guardados até a página mudar */
+const LINKS = new Map();
+function linksOf(q) {
+  const c = LINKS.get(q.id); if (c && c.u === q.updatedAt && c.b === q.blocks) return c.t;
+  const t = new Set();
+  if (q.blocks && q.blocks.length) { const s = JSON.stringify(q.blocks); if (s.includes('#p-') || s.includes('"link"')) { for (const m of s.matchAll(/#p-([\w-]+)/g)) t.add(m[1]); walkBlocks(q.blocks, b => { if (b.type === 'link' && b.pageId) t.add(b.pageId); }); } }
+  LINKS.set(q.id, { u: q.updatedAt, b: q.blocks, t }); return t;
+}
 function iconHtml(p) {
   if (p && p.icon) {
     const ic = p.icon;
@@ -161,8 +169,8 @@ class PageEditor {
     if (scroller && !focus) scroller.scrollTop = sc;
   }
   backlinks(p) {
-    const out = []; const needle = '#p-' + p.id;
-    for (const q of Store.all()) { if (q.id === p.id || Store.isGone(q)) continue; const s = JSON.stringify(q.blocks || []); if (s.includes(needle) || (s.includes('"link"') && s.includes('"pageId":"' + p.id + '"'))) out.push(q); if (out.length > 20) break; }
+    const out = [];
+    for (const q of Store.pages.values()) { if (q.id === p.id || !linksOf(q).has(p.id) || Store.isGone(q)) continue; out.push(q); if (out.length > 20) break; }
     return out;
   }
   coverMenu(anchor) {
@@ -849,7 +857,7 @@ function renderInlineEq(tx) {
     s.setAttribute('contenteditable', 'false');
     const tex = s.getAttribute('data-tex') || '';
     if (window.katex) { try { katex.render(tex, s, { throwOnError: false }); continue; } catch (e) { } }
-    s.textContent = tex;
+    s.textContent = tex; if (!window.katex) katexLater(s);
   }
 }
 function renderInline(tx) { renderInlineEq(tx); if (typeof renderMentions === 'function') renderMentions(tx); }
@@ -885,6 +893,7 @@ function renderTex(out, tex, display) {
   if (!tex || !tex.trim()) { out.append(h('span', { class: 'empty', text: display ? 'Clique para escrever uma equação em LaTeX' : 'Pré-visualização' })); return; }
   if (window.katex) { try { katex.render(tex, out, { displayMode: display, throwOnError: false }); return; } catch (e) { } }
   out.append(h('code', { text: tex }));
+  if (!window.katex) { out.setAttribute('data-tex', tex); out.setAttribute('data-disp', display ? '1' : '0'); katexLater(out); }
 }
 function deleteHead(tx, n) { deleteRange(tx, 0, n); }
 function deleteRange(tx, a, b) {

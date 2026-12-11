@@ -6,9 +6,10 @@
 <title>Bloco</title>
 <meta name="claude:search" content="Bloco é um espaço de notas e bancos de dados no estilo Notion: páginas aninhadas, editor de blocos com menu de barra, listas, tarefas, alternantes, equações e tabelas. Bancos de dados com visualizações em tabela, quadro kanban, calendário, linha do tempo, galeria, lista, feed, gráfico e formulário, com subitens, dependências, botões, automações e modelos recorrentes. Comentários, menções, lembretes, histórico de versões e blocos sincronizados. Importa exportações do Notion em Markdown e CSV e sincroniza entre dispositivos.">
 <link rel="preconnect" href="https://fonts.googleapis.com">
-<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Noto+Serif:ital,wght@0,400;0,700;1,400&family=JetBrains+Mono:wght@400;500&display=swap">
-<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/KaTeX/0.16.11/katex.min.css">
-<link rel="stylesheet" href="style.css">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<!-- fontes sem travar a abertura: o texto aparece na hora e troca de fonte quando ela chega -->
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Noto+Serif:ital,wght@0,400;0,700;1,400&family=JetBrains+Mono:wght@400;500&display=swap" media="print" onload="this.media='all'">
+<link rel="stylesheet" href="style.min.css?v=cd1cd965">
 <link rel="manifest" href="manifest.webmanifest">
 <meta name="theme-color" content="#1f1f1d">
 <link rel="icon" href="icon-192.png">
@@ -66,22 +67,7 @@
 <div id="toasts" role="status" aria-live="polite"></div>
 <input type="file" id="fileInput" hidden>
 
-<script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
-<script src="https://cdnjs.cloudflare.com/ajax/libs/KaTeX/0.16.11/katex.min.js"></script>
 <script src="config.js"></script>
-<script src="core.js"></script>
-<script src="icons.js"></script>
-<script src="editor.js"></script>
-<script src="formula.js"></script>
-<script src="props.js"></script>
-<script src="views.js"></script>
-<script src="extras.js"></script>
-<script src="more.js"></script>
-<script src="notion.js"></script>
-<script src="notionapi.js"></script>
-<script src="notionhtml.js"></script>
-<script src="io.js"></script>
-<script src="hosted.js"></script>
-<script src="app.js"></script>
+<script src="bloco.min.js?v=cd1cd965"></script>
 </body>
 </html>

@@ -62,6 +62,7 @@ function openEmojiPicker(anchor, onPick, allowRemove = true) {
         if (!q) g.append(h('button', { text: '🎲', title: 'Aleatório', onclick: () => pick(EMOJI_ALL[Math.floor(Math.random() * EMOJI_ALL.length)]) }));
       } else {
         inp.placeholder = 'Buscar ícone (ex.: livro, alvo, calendário)';
+        if (!Object.keys(LUCIDE_TAGS).length && inp.value.trim()) { loadIconTags().then(() => draw()).catch(() => { }); }
         shown = searchIcons(inp.value.trim());
         const lim = 360;
         for (const n of shown.slice(0, lim)) { const b = h('button', { title: n, 'aria-label': n, html: libIconSvg(n, color), onclick: () => pick('i:' + n + '_' + color) }); g.append(b); }
@@ -325,7 +326,7 @@ async function finishUploads(blocks, log) {
   if (log && (ok || skip)) log(`Imagens: ${ok} enviadas${skip ? ', ' + skip + ' não importadas' : ''}.`);
 }
 async function docxToPage(file, parent) {
-  const zip = await JSZip.loadAsync(file);
+  await loadZip(); const zip = await JSZip.loadAsync(file);
   const rd = async n => { const f = zip.file(n); return f ? f.async('string') : null; };
   const docXml = await rd('word/document.xml'); if (!docXml) throw new Error('Não parece um arquivo do Word (.docx)');
   const doc = xmlOf(docXml);
@@ -486,7 +487,7 @@ function enexToPages(text, name, parent) {
   const [, tg, cr, src] = db.schema;
   db.views = [newViewObj('table', db, 'Notas'), newViewObj('list', db, 'Lista')];
   const out = [db]; let k = 0;
-  const evDate = (s) => { const m = /^(\d{4})(\d\d)(\d\d)T(\d\d)(\d\d)(\d\d)?Z?/.exec(s || ''); return m ? isoLocal(`${m[1]}-${m[2]}-${m[3]}T${m[4]}:${m[5]}:${m[6] || '00'}Z`) : null; };
+  const evDate = (s) => { const m = /^(\d{4})(\d\d)(\d\d)T(\d\d)(\d\d)(\d\d)?Z?/.exec(s || ''); return m ? isoImport(`${m[1]}-${m[2]}-${m[3]}T${m[4]}:${m[5]}:${m[6] || '00'}Z`) : null; };
   for (const n of notes) {
     const g = (t) => { const e = n.getElementsByTagName(t)[0]; return e ? e.textContent : ''; };
     const media = [...n.getElementsByTagName('resource')].map(r => { const mime = (r.getElementsByTagName('mime')[0] || {}).textContent || 'application/octet-stream'; const d = r.getElementsByTagName('data')[0]; const fn = (r.getElementsByTagName('file-name')[0] || {}).textContent || ''; return d ? { image: /^image\//.test(mime), name: fn || (/^image\//.test(mime) ? 'imagem' : 'anexo'), blob: b64ToBlob(d.textContent, mime) } : null; }).filter(Boolean);
@@ -520,7 +521,7 @@ function trelloToPages(json, parent) {
     const labels = (c.labels || []).map(l => l.name || l.color).filter(Boolean);
     for (const l of c.labels || []) { const nm = l.name || l.color; if (nm && !lb.options.some(o => o.name === nm)) lb.options.push({ name: nm, color: colors[l.color] || 'gray' }); }
     if (labels.length) props[lb.id] = labels;
-    if (c.due) props[due.id] = { s: isoLocal(c.due) };
+    if (c.due) props[due.id] = { s: isoImport(c.due) };
     if (c.dueComplete) props[dc.id] = true; if (c.closed) props[arch.id] = true;
     let md = (c.desc || '').trim();
     for (const id of c.idChecklists || []) { const cl = checklists[id]; if (!cl) continue; md += '\n\n## ' + (cl.name || 'Checklist') + '\n' + (cl.checkItems || []).slice().sort((a, b) => (a.pos || 0) - (b.pos || 0)).map(i => `- [${i.state === 'complete' ? 'x' : ' '}] ${i.name}`).join('\n'); }
@@ -529,7 +530,7 @@ function trelloToPages(json, parent) {
   });
   return out;
 }
-function isoLocal(s) { const d = new Date(s); if (isNaN(d)) return String(s).slice(0, 10); return ymd(d) + (d.getHours() || d.getMinutes() ? 'T' + pad2(d.getHours()) + ':' + pad2(d.getMinutes()) : ''); }
+function isoImport(s) { const d = new Date(s); if (isNaN(d)) return String(s).slice(0, 10); return ymd(d) + (d.getHours() || d.getMinutes() ? 'T' + pad2(d.getHours()) + ':' + pad2(d.getMinutes()) : ''); }
 async function importOtherFiles(files, parent, log) {
   const out = []; let goTo = null;
   for (const f of files) {

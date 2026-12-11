@@ -91,6 +91,13 @@ No Bloco do Claude: **Backup e restauração → Backup completo com imagens e a
 
 Envie os arquivos novos para o mesmo repositório (Add file → Upload files), **sem trocar o seu `config.js`**. Quem abrir o site recebe a versão nova; os dados ficam onde estão.
 
+## Como o código está organizado
+
+- `src/` — o código-fonte, um arquivo por parte do app.
+- `bloco.min.js`, `style.min.css`, `icons-tags.js`, `index.html`, `sw.js` — a versão publicada, gerada a partir de `src/` com `node build.mjs .` (precisa do esbuild: `npm i esbuild`). Ela junta e compacta tudo num arquivo só, para o site abrir mais rápido.
+- `config.js` — a sua configuração (não é gerado; o build não mexe nele).
+- `worker/` — o Worker da Cloudflare.
+
 ## Problemas comuns
 
 - **"Error 400: redirect_uri_mismatch" ou "origin_mismatch"** — a origem na parte 2.6 não bate com o endereço do site. Use só `https://SEU-USUARIO.github.io` (sem `/bloco`).

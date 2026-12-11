@@ -81,13 +81,37 @@ function isAssetUrl(u) { u = String(u || ''); return /^(\/|\.\/)?_blob\//.test(u
 async function assetUrl(u) { return u; }
 function norm(s) { return String(s || '').normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase(); }
 
+const LIBS = { katex: 'https://cdnjs.cloudflare.com/ajax/libs/KaTeX/0.16.11/katex.min.js', katexCss: 'https://cdnjs.cloudflare.com/ajax/libs/KaTeX/0.16.11/katex.min.css', jszip: 'https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js', hljs: 'https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.12.0/highlight.min.js', mermaid: 'https://cdnjs.cloudflare.com/ajax/libs/mermaid/12.4.1/mermaid.min.js' };
+const Lazy = {};
+function loadScript(url) { if (Lazy[url]) return Lazy[url]; Lazy[url] = new Promise((res, rej) => { const s = document.createElement('script'); s.src = url; s.onload = () => res(); s.onerror = () => { delete Lazy[url]; rej(new Error('Não consegui carregar ' + url)); }; document.head.append(s); }); return Lazy[url]; }
+/* bibliotecas só quando precisa: o app abre sem esperar por elas */
+async function loadZip() { if (!window.JSZip) await loadScript(LIBS.jszip); return window.JSZip; }
+let _ktx = null;
+function loadKatex() {
+  if (window.katex) return Promise.resolve(window.katex);
+  if (!_ktx) { const l = document.createElement('link'); l.rel = 'stylesheet'; l.href = LIBS.katexCss; document.head.append(l); _ktx = loadScript(LIBS.katex).then(() => window.katex); }
+  return _ktx;
+}
+// equações desenhadas antes do KaTeX chegar são refeitas quando ele chega
+function katexLater(el) { el.setAttribute('data-ktx', '1'); loadKatex().then(() => { for (const x of document.querySelectorAll('[data-ktx]')) { x.removeAttribute('data-ktx'); const tex = x.getAttribute('data-tex') || ''; try { katex.render(tex, x, { displayMode: x.getAttribute('data-disp') === '1', throwOnError: false }); } catch (e) { } } }).catch(() => { }); }
+
 /* ---------- armazenamento ---------- */
+/* Mapa de páginas que mantém um índice pai → filhos, para não varrer tudo a cada consulta */
+class PageMap extends Map {
+  constructor() { super(); this.kids = new Map(); this.par = new Map(); }
+  _link(p) { const k = p.parent || ''; const old = this.par.get(p.id); if (old === k) return; if (old !== undefined) { const s = this.kids.get(old); if (s) s.delete(p.id); } let s = this.kids.get(k); if (!s) this.kids.set(k, s = new Set()); s.add(p.id); this.par.set(p.id, k); }
+  set(id, p) { super.set(id, p); if (p) this._link(p); return this; }
+  delete(id) { const k = this.par.get(id); if (k !== undefined) { const s = this.kids.get(k); if (s) s.delete(id); this.par.delete(id); } return super.delete(id); }
+  clear() { super.clear(); this.kids.clear(); this.par.clear(); }
+  under(id) { const out = []; const s = this.kids.get(id || ''); if (s) for (const cid of s) { const p = super.get(cid); if (!p) continue; if ((p.parent || '') !== (id || '')) { this._link(p); continue; } out.push(p); } return out; }
+  reindex(p) { if (p) this._link(p); }
+}
 const Store = {
-  pages: new Map(), mode: 'boot', db: null, uid: null, col: null,
+  pages: new PageMap(), mode: 'boot', db: null, uid: null, col: null,
   loaded: false, cacheOnly: true, listeners: new Set(),
   timers: new Map(), writing: new Set(), again: new Set(), errors: 0,
   on(fn) { this.listeners.add(fn); },
-  emit(ids, info = {}) { if (typeof bumpValues === 'function') bumpValues(); for (const fn of this.listeners) try { fn(ids, info); } catch (e) { console.error(e); } },
+  emit(ids, info = {}) { for (const id of ids) this.pages.reindex(this.pages.get(id)); if (typeof bumpValues === 'function') bumpValues(); for (const fn of this.listeners) try { fn(ids, info); } catch (e) { console.error(e); } },
   get(id) { return this.pages.get(id); },
   all() { return [...this.pages.values()]; },
 
@@ -248,20 +272,18 @@ const Store = {
   },
   descendants(id) {
     const out = []; const stack = [id];
-    const kids = new Map();
-    for (const p of this.pages.values()) { if (p.parent) { if (!kids.has(p.parent)) kids.set(p.parent, []); kids.get(p.parent).push(p); } }
-    while (stack.length) { const x = stack.pop(); for (const c of kids.get(x) || []) { out.push(c); stack.push(c.id); } }
+    while (stack.length) { const x = stack.pop(); for (const c of this.pages.under(x)) { out.push(c); stack.push(c.id); } }
     return out;
   },
   children(id, { rows = false } = {}) {
     const out = [];
-    for (const p of this.pages.values()) if (p.parent === id && !p.trashed && !p.template) out.push(p);
+    for (const p of this.pages.under(id)) if (!p.trashed && !p.template) out.push(p);
     const parent = id ? this.get(id) : null;
     if (parent && parent.kind === 'db' && !rows) return [];
     return out.sort((a, b) => (a.order || 0) - (b.order || 0));
   },
-  rows(dbId, withTemplates) { const out = []; for (const p of this.pages.values()) if (p.parent === dbId && !p.trashed && (withTemplates || !p.template)) out.push(p); return out; },
-  templates(dbId) { const out = []; for (const p of this.pages.values()) if (p.parent === dbId && !p.trashed && p.template) out.push(p); return out.sort((a, b) => (a.order || 0) - (b.order || 0)); },
+  rows(dbId, withTemplates) { const out = []; for (const p of this.pages.under(dbId)) if (!p.trashed && (withTemplates || !p.template)) out.push(p); return out; },
+  templates(dbId) { const out = []; for (const p of this.pages.under(dbId)) if (!p.trashed && p.template) out.push(p); return out.sort((a, b) => (a.order || 0) - (b.order || 0)); },
   isRow(p) { const par = p && p.parent && this.get(p.parent); return !!(par && par.kind === 'db'); },
   ancestors(p) { const out = []; let cur = p, guard = 0; while (cur && cur.parent && guard++ < 50) { cur = this.get(cur.parent); if (cur) out.unshift(cur); } return out; },
   isGone(p) { if (!p) return true; if (p.trashed) return true; return this.ancestors(p).some(a => a.trashed); }
@@ -417,22 +439,6 @@ function toast(msg, { action, ms = 4000 } = {}) {
 
 /* emoji para ícones */
 const EMOJI = ('📄 📝 📓 📔 📒 📕 📗 📘 📙 📚 🗂️ 📁 📂 🗃️ 📋 📌 📍 📎 ✏️ 🖊️ 🖋️ 🗒️ 📅 📆 🗓️ ⏰ ⏳ ✅ ☑️ ✔️ ❌ ⭐ 🌟 ✨ 💡 🔥 ⚡ 🎯 🚀 🏁 🏆 🎓 🎨 🎵 🎬 📷 🎮 🧩 🧠 💬 💭 📣 🔔 🔑 🔒 🧭 🗺️ 🌍 🏠 🏢 🏫 🛠️ ⚙️ 🔧 🔬 🧪 🧮 📐 📏 💻 🖥️ 📱 ⌨️ 💾 📊 📈 📉 💰 💳 🧾 🛒 🎁 ☕ 🍵 🍎 🍰 🌱 🌿 🌸 🌻 🌙 ☀️ 🌈 ❄️ 🌊 🐱 🐶 🦊 🐻 🐼 🦋 🐝 💜 💙 💚 💛 🧡 ❤️ 🤍 🖤 😀 😊 😎 🤓 🥳 🙌 👍 💪 🧘 🏃 ✈️ 🚲 🧳 🎒 👗 🧵 🪡 🧶 ✂️ 🩰 🎲 ♟️ 🃏 📖 🔖 🏷️').split(' ');
-function openEmojiPicker(anchor, onPick, allowRemove = true) {
-  openPop(anchor, (el, close) => {
-    const top = h('div', { class: 'row' });
-    const inp = h('input', { type: 'text', placeholder: 'Cole qualquer emoji ou caractere', maxlength: '8' });
-    inp.addEventListener('keydown', e => { if (e.key === 'Enter' && inp.value.trim()) { onPick(inp.value.trim()); close(); } });
-    top.append(inp);
-    if (allowRemove) top.append(h('button', { class: 'btn sec', style: { flex: 'none' }, text: 'Remover', onclick: () => { onPick(''); close(); } }));
-    el.append(top);
-    const g = h('div', { class: 'emoji-grid' });
-    for (const em of EMOJI) g.append(h('button', { text: em, onclick: () => { onPick(em); close(); } }));
-    g.append(h('button', { text: '🎲', title: 'Aleatório', onclick: () => { onPick(EMOJI[Math.floor(Math.random() * EMOJI.length)]); close(); } }));
-    el.append(g);
-    if (Caps.assets && allowRemove !== 'noimg') el.append(h('button', { class: 'mi', onclick: () => { close(); pickFile('image/*', async f => { try { toast('Enviando ícone…'); onPick(await uploadFile(f)); } catch (e) { toast(e.message || 'Falha no envio'); } }); } }, h('span', { class: 'mic', text: '⇡' }), 'Enviar imagem como ícone'));
-    setTimeout(() => inp.focus(), 0);
-  }, { cls: 'wide', stack: true });
-}
 
 /* caret helpers */
 function caretOffset(el) {

@@ -876,21 +876,33 @@ const Inbox = {
   load(k) { try { return new Set(JSON.parse(localStorage.getItem(k) || '[]')); } catch (e) { return new Set(); } },
   keep(k, s) { try { localStorage.setItem(k, JSON.stringify([...s].slice(-800))); } catch (e) { } },
   init() { this.done = this.load('bloco-inbox-done'); this.notified = this.load('bloco-notified'); try { this.msgs = JSON.parse(localStorage.getItem('bloco-inbox-msgs') || '[]'); } catch (e) { this.msgs = []; } },
+  cache: new Map(),
   collect() {
     const out = [];
-    for (const p of Store.all()) {
-      if (p.trashed || p.template || Store.isGone(p)) continue;
-      if (p.blocks && p.blocks.length) walkBlocks(p.blocks, b => {
+    for (const p of Store.pages.values()) {
+      if (p.trashed || p.template) continue;
+      const c = this.cache.get(p.id);
+      let items;
+      if (c && c.u === p.updatedAt && c.b === p.blocks && c.pr === p.props) items = c.items;
+      else { items = this.scan(p); this.cache.set(p.id, { u: p.updatedAt, b: p.blocks, pr: p.props, items }); }
+      if (items.length && !Store.isGone(p)) out.push(...items);
+    }
+    return out.sort((a, b) => a.at - b.at);
+  },
+  scan(p) {
+    const out = [];
+    {
+      if (p.blocks && p.blocks.length && JSON.stringify(p.blocks).includes('data-r=')) walkBlocks(p.blocks, b => {
         if (!b.text || !b.text.includes('data-r=')) return;
         const re = /data-r="([^"]+)"/g; let m;
         while ((m = re.exec(b.text))) { const at = parseYmd(m[1]); if (at) out.push({ key: p.id + ':' + b.id + ':' + m[1], pid: p.id, bid: b.id, at, label: htmlText(b.text).replace(/⏰\s*[^\s]+(\s\d\d:\d\d)?/g, '').replace(/\s+/g, ' ').trim().slice(0, 140) || 'Lembrete' }); }
       });
       if (p.props && p.parent) {
-        const db = Store.get(p.parent); if (!db || db.kind !== 'db') continue;
+        const db = Store.get(p.parent); if (!db || db.kind !== 'db') return out;
         for (const pr of db.schema || []) if (pr.type === 'date') { const v = p.props[pr.id]; if (v && v.rem) { const at = reminderTime(v); if (at) out.push({ key: p.id + ':' + pr.id + ':' + v.s + ':' + v.rem, pid: p.id, at, label: pr.name + ': ' + fmtDate(v) }); } }
       }
     }
-    return out.sort((a, b) => a.at - b.at);
+    return out;
   },
   addMsg(text, pid) { this.msgs.unshift({ id: uid(8), text, pid, at: Date.now() }); this.msgs = this.msgs.slice(0, 100); try { localStorage.setItem('bloco-inbox-msgs', JSON.stringify(this.msgs)); } catch (e) { } this.badge(); },
   tick() {
@@ -908,7 +920,8 @@ const Inbox = {
     this.badge();
   },
   unread() { const now = new Date(); return this.collect().filter(r => r.at <= now && !this.done.has(r.key)).length + this.msgs.filter(m => !this.done.has(m.id)).length; },
-  badge() { const b = $('#inboxBadge'); if (!b) return; const n = this.unread(); b.textContent = n > 99 ? '99+' : String(n); b.hidden = !n; },
+  badge() { clearTimeout(this._bt); this._bt = setTimeout(() => this.badgeNow(), 800); },
+  badgeNow() { const b = $('#inboxBadge'); if (!b) return; const n = this.unread(); b.textContent = n > 99 ? '99+' : String(n); b.hidden = !n; },
   markDone(key) { this.done.add(key); this.keep('bloco-inbox-done', this.done); this.badge(); }
 };
 Inbox.init();
@@ -1267,9 +1280,6 @@ function recurringTick() {
 }
 
 /* ---------- código: realce de sintaxe e diagramas Mermaid ---------- */
-const LIBS = { hljs: 'https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.12.0/highlight.min.js', mermaid: 'https://cdnjs.cloudflare.com/ajax/libs/mermaid/12.4.1/mermaid.min.js' };
-const Lazy = {};
-function loadScript(url) { if (Lazy[url]) return Lazy[url]; Lazy[url] = new Promise((res, rej) => { const s = document.createElement('script'); s.src = url; s.onload = () => res(); s.onerror = () => { delete Lazy[url]; rej(new Error('Não consegui carregar ' + url)); }; document.head.append(s); }); return Lazy[url]; }
 const HL_LANG = { 'c++': 'cpp', 'c#': 'csharp', html: 'xml', latex: 'latex', 'texto simples': null, mermaid: null, bash: 'bash', powershell: 'powershell', dockerfile: 'dockerfile' };
 let mermaidN = 0;
 function codeExtras(node, tx, b, l) {
@@ -1351,7 +1361,7 @@ function pageToHtml(p) {
   const css = `body{font:16px/1.6 ui-sans-serif,-apple-system,"Segoe UI",Helvetica,Arial,sans-serif;font-variant-numeric:lining-nums;color:#37352f;max-width:760px;margin:40px auto;padding:0 24px}h1{font-size:2.2em;margin:.2em 0 .4em}h2{font-size:1.5em}h3{font-size:1.25em}h4{font-size:1.05em}blockquote{border-left:3px solid currentColor;margin:4px 0;padding:0 14px}.xl{display:flex;gap:6px}.xm{min-width:1.2em}.xdone>div{text-decoration:line-through;opacity:.6}.xcall{display:flex;gap:10px;padding:14px;border-radius:6px;background:#f1f1ef}pre{background:#f7f6f3;padding:14px;border-radius:6px;overflow:auto;font:13px/1.5 ui-monospace,Menlo,monospace}table{border-collapse:collapse;width:100%;margin:8px 0}td,th{border:1px solid #e9e9e7;padding:6px 8px;text-align:left;vertical-align:top}th{background:#f7f6f3}.props th{width:30%;background:none;color:#787774;font-weight:400}.xcols{display:flex;gap:24px}.xcols>div{flex:1}img{max-width:100%}a{color:inherit}.mdate,.mpage{color:#787774}.c-gray{color:#787774}.c-brown{color:#9f6b53}.c-orange{color:#d9730d}.c-yellow{color:#cb912f}.c-green{color:#448361}.c-blue{color:#337ea9}.c-purple{color:#9065b0}.c-pink{color:#c14c8a}.c-red{color:#d44c47}.bg-gray{background:#f1f1ef}.bg-brown{background:#f4eeee}.bg-orange{background:#fbecdd}.bg-yellow{background:#fbf3db}.bg-green{background:#edf3ec}.bg-blue{background:#e7f3f8}.bg-purple{background:rgba(244,240,247,.8)}.bg-pink{background:rgba(249,238,243,.8)}.bg-red{background:#fdebec}`;
   return `<!DOCTYPE html>\n<html lang="pt-BR"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${esc(p.title || 'Sem título')}</title><link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/KaTeX/0.16.11/katex.min.css"><style>${css}</style></head><body><article><h1>${icon}${esc(p.title || 'Sem título')}</h1>${props}${body}</article></body></html>`;
 }
-function exportHtml(pid) { const p = Store.get(pid); if (!p) return; saveDownload(safeName(p.title || 'pagina') + '.html', pageToHtml(p)); }
+async function exportHtml(pid) { const p = Store.get(pid); if (!p) return; if (JSON.stringify(p.blocks || []).includes('equation') || JSON.stringify(p.blocks || []).includes('data-tex')) await loadKatex().catch(() => { }); saveDownload(safeName(p.title || 'pagina') + '.html', pageToHtml(p)); }
 function printPage() { closePops(); document.documentElement.classList.add('printing'); setTimeout(() => { try { window.print(); } catch (e) { toast('A impressão não está disponível aqui. Use “Exportar HTML” e imprima pelo navegador.'); } document.documentElement.classList.remove('printing'); }, 60); }
 
 /* ---------- lixeira: exclusão automática após 30 dias ---------- */

@@ -210,7 +210,7 @@ function baseOf(p) { return p.slice(p.lastIndexOf('/') + 1); }
 async function readImport(files, log) {
   const entries = new Map();
   const addZip = async (data, prefix) => {
-    if (!window.JSZip) throw new Error('Não consegui carregar o leitor de .zip. Verifique a conexão e recarregue.');
+    await loadZip();
     const zip = await JSZip.loadAsync(data, { decodeFileName: bytes => new TextDecoder('utf-8').decode(bytes) });
     const list = [];
     zip.forEach((path, f) => { if (!f.dir) list.push([path, f]); });
@@ -537,7 +537,7 @@ function looseVal(s) {
   return s;
 }
 async function exportZip(rootId) {
-  if (!window.JSZip) throw new Error('Leitor de .zip indisponível.');
+  await loadZip();
   const zip = new JSZip();
   const add = (p, dir) => {
     const name = mdName(p);
