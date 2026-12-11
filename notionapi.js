@@ -5,6 +5,29 @@
    (worker/bloco-worker.js), que só repassa leituras.
    ============================================================ */
 const NAPI_VERSION = '2025-09-03';
+/* Espera que não é freada quando a aba fica em segundo plano: o navegador
+   atrasa os timers da página, mas não os de um worker dedicado. */
+const BgTimer = (() => {
+  let w = null, n = 0; const cb = new Map();
+  try {
+    w = new Worker(URL.createObjectURL(new Blob(['onmessage=e=>setTimeout(()=>postMessage(e.data.id),e.data.ms)'], { type: 'text/javascript' })));
+    w.onmessage = (e) => { const f = cb.get(e.data); cb.delete(e.data); if (f) f(); };
+    w.onerror = () => { w = null; for (const f of cb.values()) setTimeout(f, 0); cb.clear(); };
+  } catch (e) { w = null; }
+  return { sleep(ms) { ms = Math.max(0, ms | 0); if (!w) return new Promise(r => setTimeout(r, ms)); return new Promise(r => { const id = ++n; cb.set(id, r); w.postMessage({ id, ms }); }); } };
+})();
+const bgSleep = (ms) => BgTimer.sleep(ms);
+
+/* Progresso salvo da importação (para continuar se a aba fechar) */
+const ImportCkpt = {
+  db: null,
+  async open() { if (this.db) return this.db; this.db = await new Promise((res, rej) => { const r = indexedDB.open('bloco-import', 1); r.onupgradeneeded = () => r.result.createObjectStore('ck'); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); }); return this.db; },
+  async tx(mode, fn) { const db = await this.open(); return new Promise((res, rej) => { const t = db.transaction('ck', mode); const q = fn(t.objectStore('ck')); t.oncomplete = () => res(q && q.result); t.onerror = () => rej(t.error); t.onabort = () => rej(t.error); }); },
+  who() { try { const a = window.Hosted && Hosted.account && Hosted.account(); return (a && a.sub) || 'local'; } catch (e) { return 'local'; } },
+  async load() { try { const c = await this.tx('readonly', s => s.get('current')); return c && c.who === this.who() ? c : null; } catch (e) { return null; } },
+  async save(c) { c.who = this.who(); c.savedAt = Date.now(); await this.tx('readwrite', s => s.put(c, 'current')); },
+  async clear() { try { await this.tx('readwrite', s => s.delete('current')); } catch (e) { } }
+};
 const NApi = {
   calls: 0, _times: [],
   base() { return String((window.BLOCO_CONFIG || {}).worker || '').trim().replace(/\/$/, ''); },
@@ -16,7 +39,7 @@ const NApi = {
     for (; ;) {
       const now = Date.now(); this._times = this._times.filter(t => now - t < 1100);
       if (this._times.length < 3) { this._times.push(now); return; }
-      await new Promise(r => setTimeout(r, 1110 - (now - this._times[0])));
+      await bgSleep(1110 - (now - this._times[0]));
     }
   },
   async req(method, path, body, tries = 0) {
@@ -25,13 +48,13 @@ const NApi = {
     try {
       r = await fetch(this.base() + '/notion/v1/' + path, { method, headers: { 'X-Notion-Token': this.token(), 'Notion-Version': NAPI_VERSION, 'Content-Type': 'application/json' }, body: body ? JSON.stringify(body) : undefined });
     } catch (e) {
-      if (tries < 3) { await new Promise(r2 => setTimeout(r2, 1200 * (tries + 1))); return this.req(method, path, body, tries + 1); }
+      if (tries < 5) { await bgSleep(1500 * (tries + 1)); return this.req(method, path, body, tries + 1); }
       const err = new Error('Não consegui falar com o Worker. Confira o endereço em config.js e sua conexão.'); err.code = 'network'; throw err;
     }
     this.calls++;
     if ((r.status === 429 || r.status >= 500) && tries < 6) {
       const wait = (+(r.headers.get('Retry-After') || 0) * 1000) || 1000 * 2 ** tries;
-      await new Promise(r2 => setTimeout(r2, Math.min(30000, wait)));
+      await bgSleep(Math.min(60000, wait));
       return this.req(method, path, body, tries + 1);
     }
     const j = await r.json().catch(() => ({}));
@@ -141,10 +164,10 @@ async function napiBlocks(list, ctx, ind = 0) {
       const ext = d.type === 'external' ? (d.external || {}).url : '';
       const name = d.name || (d.type === 'file' ? decodeSafe(String(d.file.url).split('?')[0].split('/').pop()) : '') || kind;
       const cap = rtHtml(d.caption, ctx);
-      if (kind === 'image') { const nb = push(newBlock('image', { indent: ind, text: cap })); if (ext) nb.url = ext; else if (d.type === 'file') ctx.file(nb, 'url', d.file.url, name); else ctx.miss('imagem enviada por outro meio'); return; }
+      if (kind === 'image') { const nb = push(newBlock('image', { indent: ind, text: cap })); if (ext) nb.url = ext; else if (d.type === 'file') ctx.file(nb, 'url', d.file.url, name, 'b:' + nid(b.id)); else ctx.miss('imagem enviada por outro meio'); return; }
       if (ext && kind !== 'file' && kind !== 'pdf') { push(newBlock('bookmark', { indent: ind, url: ext, kind: 'Incorporado', text: cap })); return; }
       const nb = push(newBlock('file', { indent: ind, kind: { pdf: 'PDF', audio: 'Áudio', video: 'Vídeo', file: 'Arquivo' }[kind], text: esc(name), url: ext || '' }));
-      if (!ext && d.type === 'file') ctx.file(nb, 'url', d.file.url, name);
+      if (!ext && d.type === 'file') ctx.file(nb, 'url', d.file.url, name, 'b:' + nid(b.id));
     };
     switch (t) {
       case 'paragraph': push(newBlock('text', { indent: ind, text: rtHtml(d.rich_text, ctx) })); out.push(...await kids(ind + 1)); break;
@@ -159,7 +182,7 @@ async function napiBlocks(list, ctx, ind = 0) {
       case 'to_do': push(newBlock('todo', { indent: ind, checked: !!d.checked, text: rtHtml(d.rich_text, ctx) })); out.push(...await kids(ind + 1)); break;
       case 'toggle': push(newBlock('toggle', { indent: ind, text: rtHtml(d.rich_text, ctx), open: false })); out.push(...await kids(ind + 1)); break;
       case 'quote': push(newBlock('quote', { indent: ind, text: rtHtml(d.rich_text, ctx) })); out.push(...await kids(ind + 1)); break;
-      case 'callout': { const nb = push(newBlock('callout', { indent: ind, text: rtHtml(d.rich_text, ctx), icon: '' })); ctx.iconFix(nb, 'icon', d.icon); out.push(...await kids(ind + 1)); break; }
+      case 'callout': { const nb = push(newBlock('callout', { indent: ind, text: rtHtml(d.rich_text, ctx), icon: '' })); ctx.iconFix(nb, 'icon', d.icon, 'b:' + nid(b.id)); out.push(...await kids(ind + 1)); break; }
       case 'code': push(newBlock('code', { indent: ind, text: rtPlain(d.rich_text), lang: napiLang(d.language), caption: rtHtml(d.caption, ctx) || undefined })); break;
       case 'equation': push(newBlock('equation', { indent: ind, text: d.expression || '' })); break;
       case 'divider': push(newBlock('divider', { indent: ind })); break;
@@ -244,7 +267,7 @@ function napiVal(p, v, ctx) {
     case 'date': return napiDate(v.date);
     case 'people': return (v.people || []).map(u => u.name || ctx.userName(u.id));
     case 'created_by': case 'last_edited_by': { const u = v[v.type]; return u ? [u.name || ctx.userName(u.id)] : undefined; }
-    case 'files': return (v.files || []).map(f => { const o = { name: f.name || '', url: f.type === 'external' ? (f.external || {}).url || '' : '' }; if (f.type === 'file') ctx.file(o, 'url', f.file.url, f.name); return o; });
+    case 'files': return (v.files || []).map((f, i) => { const o = { name: f.name || '', url: f.type === 'external' ? (f.external || {}).url || '' : '' }; if (f.type === 'file') ctx.file(o, 'url', f.file.url, f.name, ctx.fileSrc ? ctx.fileSrc(i) : ''); return o; });
     case 'checkbox': return !!v.checkbox;
     case 'url': return v.url || undefined;
     case 'email': return v.email || undefined;
@@ -320,31 +343,44 @@ function napiView(v, db, P) {
 }
 
 /* ---------- rastreamento ---------- */
-async function importFromNotionApi(roots, { log = () => { }, progress = () => { }, into = null, rowContentLimit = 300, children = true, comments = false, files = true, keepIds = false } = {}) {
-  const pages = new Map(), dbByDs = new Map(), dbInfo = new Map();
-  const queue = [], seen = new Set(), users = new Map(), fileJobs = [], srcNeeded = [];
-  const report = { miss: new Map(), linked: 0, forms: 0, filesFailed: 0, errors: [], viewsMissing: 0, comments: 0 };
-  const missPages = new Set();
+/* opções:
+   files: true (baixa no fim) · 'defer' (deixa marcado para quem chamou) · false
+   skipRowContent(id): true quando o conteúdo do item já vem de outro lugar (export)
+   checkpoint: { meta } liga o salvamento do progresso; resume: estado salvo
+   status(info): progresso para a tela (feitas, na fila, consultas/s, minutos que faltam) */
+async function importFromNotionApi(roots, opts = {}) {
+  const { log = () => { }, progress = () => { }, status = () => { }, into = null, rowContentLimit = 300, children = true, files = true, keepIds = false, skipRowContent = null, checkpoint = null, resume = null } = opts;
+  let comments = !!opts.comments;
+  const R = resume && resume.state;
+  const pages = new Map(R ? R.pages.map(p => [p.id, p]) : []);
+  const dbByDs = new Map(R ? R.dbByDs : []), dbInfo = new Map(R ? R.dbInfo : []);
+  const queue = R ? R.queue : [], seen = new Set(R ? R.seen : []), users = new Map(R ? R.users : []), srcNeeded = R ? R.srcNeeded : [];
+  const report = R ? Object.assign(R.report, { miss: new Map(R.report.miss) }) : { miss: new Map(), linked: 0, forms: 0, filesFailed: 0, errors: [], viewsMissing: 0, comments: 0, skippedRows: 0 };
+  const missPages = new Set(R ? R.missPages : []);
+  let done = R ? R.done : 0; const startedAt = R ? R.startedAt : Date.now();
   const miss = (what, pid) => { report.miss.set(what, (report.miss.get(what) || 0) + 1); if (pid) missPages.add(pid); };
-  const tick = (msg) => { if (msg) log(msg); progress(NApi.calls); };
-  try { for (const u of await NApi.all('GET', 'users')) users.set(nid(u.id), u.name || (u.person && u.person.email) || ''); } catch (e) { log('Nomes de pessoas indisponíveis (ligue “Ler informações de usuários” na integração).'); }
+  const callTimes = [];
+  const tick = (msg) => { if (msg) log(msg); callTimes.push(Date.now()); progress(NApi.calls); };
+  if (!R) { try { for (const u of await NApi.all('GET', 'users')) users.set(nid(u.id), u.name || (u.person && u.person.email) || ''); } catch (e) { log('Nomes de pessoas indisponíveis (ligue “Ler informações de usuários” na integração).'); } }
+  else log(`Continuando de onde parou: ${done} itens já lidos, ${queue.length} na fila.`);
   const userName = (id) => users.get(nid(id)) || 'Usuário do Notion';
   const childrenOf = async (id) => { const r = await NApi.all('GET', 'blocks/' + id + '/children'); tick(); return r; };
+  const mark = (obj, key, url, name, src) => { obj[key] = ''; (obj._nf || (obj._nf = {}))[key] = { u: url, n: name || 'arquivo', s: src || '' }; };
   const ctxFor = (kids, pid) => ({
     userName, children: childrenOf, miss: (w) => miss(w, pid),
     onChild: (id, kind, info) => kids.push({ id, kind, info }),
-    file: (obj, key, url, name) => { obj[key] = ''; fileJobs.push({ obj, key, url, name: name || 'arquivo' }); },
-    iconFix: (obj, key, ic) => setIcon(obj, key, ic)
+    file: (obj, key, url, name, src) => mark(obj, key, url, name, src),
+    iconFix: (obj, key, ic, src) => setIcon(obj, key, ic, src)
   });
-  function setIcon(obj, key, ic) {
+  function setIcon(obj, key, ic, src) {
     if (!ic) { obj[key] = ''; return; }
-    if (ic.type === 'file' || ic.type === 'custom_emoji') { const url = (ic.file || ic.custom_emoji || {}).url; obj[key] = url ? 'u:' + url : ''; if (url) fileJobs.push({ obj, key, url, name: 'icone', icon: true }); return; }
+    if (ic.type === 'file' || ic.type === 'custom_emoji') { const url = (ic.file || ic.custom_emoji || {}).url; if (url) { mark(obj, key, url, 'icone', src); obj[key] = 'u:' + url; } else obj[key] = ''; return; }
     obj[key] = iconFrom(ic);
   }
-  function setCover(obj, cv) {
+  function setCover(obj, cv, src) {
     if (!cv) { obj.cover = ''; return; }
     if (cv.type === 'external') { obj.cover = cv.external.url; return; }
-    if (cv.type === 'file') { obj.cover = ''; fileJobs.push({ obj, key: 'cover', url: cv.file.url, name: 'capa' }); }
+    if (cv.type === 'file') mark(obj, 'cover', cv.file.url, 'capa', src);
   }
   async function loadComments(rec, blockIds) {
     const threads = new Map();
@@ -360,21 +396,11 @@ async function importFromNotionApi(roots, { log = () => { }, progress = () => { 
     await pool(blockIds.slice(0, 200), 2, (b) => add(b.nid, 'b:' + b.id));
     if (threads.size) { rec.comments = (rec.comments || []).concat([...threads.values()]); report.comments += threads.size; }
   }
-  for (const r of roots) queue.push({ id: nid(r.id), parent: into, kind: r.type === 'database' ? 'database' : 'page', root: true });
-  while (queue.length) {
-    const job = queue.shift(); if (!job.id || seen.has(job.id + job.kind)) continue; seen.add(job.id + job.kind);
-    try { if (job.kind === 'ds') await ensureDs(job.id, null, job); else if (job.kind === 'database') await doDatabase(job); else await doPage(job); }
-    catch (e) {
-      const m = napiErr(e);
-      if (job.kind === 'database' && (e.status === 404 || e.status === 400) && job.fromBlock) { report.linked++; if (job.parent) missPages.add(job.parent); const holder = job.parent && pages.get(job.parent); if (holder) holder.blocks = holder.blocks.filter(b => b.pageId !== job.id); }
-      else { log('⚠ ' + (job.title || job.id) + ': ' + m); report.errors.push((job.title || 'Sem título') + ': ' + m); }
-      if (e.status === 401 || e.code === 'network' || e.code === 'origin') throw e;
-    }
-  }
+  const pushKids = (kids, parent) => { if (children) for (const k of kids) queue.push({ id: k.id, parent, kind: k.kind, title: k.info && k.info.title, fromBlock: true }); };
   async function doPage(job) {
     const p = await NApi.req('GET', 'pages/' + job.id); tick();
     const rec = pages.get(job.id) || { id: job.id, parent: job.parent, kind: 'page', props: {}, createdAt: Date.parse(p.created_time) || Date.now() };
-    rec.title = napiTitle(p); setIcon(rec, 'icon', p.icon); setCover(rec, p.cover);
+    rec.title = napiTitle(p); setIcon(rec, 'icon', p.icon, 'pi:' + job.id); setCover(rec, p.cover, 'pc:' + job.id);
     rec.updatedAt = Date.parse(p.last_edited_time) || Date.now();
     const kids = [];
     rec.blocks = await napiBlocks(await childrenOf(job.id), ctxFor(kids, job.id));
@@ -382,7 +408,13 @@ async function importFromNotionApi(roots, { log = () => { }, progress = () => { 
     pages.set(rec.id, rec);
     log('Página: ' + (rec.title || 'Sem título'));
     if (comments) { const ids = []; walkBlocks(rec.blocks, b => { if (b.nid) ids.push(b); }); try { await loadComments(rec, ids); } catch (e) { log('Comentários indisponíveis: ' + napiErr(e)); comments = false; } }
-    if (children) for (const k of kids) queue.push({ id: k.id, parent: rec.id, kind: k.kind, title: k.info && k.info.title, fromBlock: true });
+    pushKids(kids, rec.id);
+  }
+  async function doRowContent(job) {
+    const row = pages.get(job.id); if (!row) return;
+    const kids = [];
+    row.blocks = await napiBlocks(await childrenOf(job.id), ctxFor(kids, job.id));
+    pushKids(kids, row.id);
   }
   async function doDatabase(job) {
     const d = await NApi.req('GET', 'databases/' + job.id); tick();
@@ -392,24 +424,27 @@ async function importFromNotionApi(roots, { log = () => { }, progress = () => { 
     for (const s of d.data_sources || []) {
       const dbId = await ensureDs(nid(s.id), first ? null : job.id, job);
       const db = pages.get(dbId);
-      if (!first) { first = dbId; db.title = title; setIcon(db, 'icon', d.icon); if (d.cover) setCover(db, d.cover); if (job.parent !== undefined && !db._placed) { db.parent = job.parent; db._placed = true; } if (d.description && d.description.length) db.desc = rtHtml(d.description, { userName }); }
+      if (!first) { first = dbId; db.title = title; setIcon(db, 'icon', d.icon, 'di:' + job.id); if (d.cover) setCover(db, d.cover, 'dc:' + job.id); if (job.parent !== undefined && !db._placed) { db.parent = job.parent; db._placed = true; } if (d.description && d.description.length) db.desc = rtHtml(d.description, { userName }); }
       else { db.parent = first; const host = pages.get(first); if (host && !host.blocks.some(b => b.pageId === dbId)) host.blocks.push(newBlock('db', { pageId: dbId })); }
     }
     log('Banco de dados: ' + title);
   }
-  async function ensureDs(dsId, wantId, job) {
-    if (dbByDs.has(dsId)) return dbByDs.get(dsId);
+  const dsProm = new Map();
+  function ensureDs(dsId, wantId, job) {
+    if (dsProm.has(dsId)) return dsProm.get(dsId);
+    if (dbByDs.has(dsId)) return Promise.resolve(dbByDs.get(dsId));
+    const pr = buildDs(dsId, wantId, job).finally(() => dsProm.delete(dsId));
+    dsProm.set(dsId, pr); return pr;
+  }
+  async function buildDs(dsId, wantId, job) {
     const ds = await NApi.req('GET', 'data_sources/' + dsId); tick();
     let dbId = wantId || nid(ds.parent && ds.parent.database_id) || dsId;
     if (!wantId && pages.has(dbId) && pages.get(dbId)._ds && pages.get(dbId)._ds !== dsId) dbId = dsId;
-    dbByDs.set(dsId, dbId);
     const schema = napiSchema(ds.properties);
     const P = (key) => key == null ? null : schema.find(x => x._nid === key || x.name === key || (key === 'title' && x.type === 'title'));
     const db = pages.get(dbId) || { id: dbId, kind: 'db', parent: null, props: {}, blocks: [], createdAt: Date.parse(ds.created_time) || Date.now(), order: Date.now() + pages.size };
-    db.kind = 'db'; db.title = rtPlain(ds.title) || db.title || 'Sem título'; if (!db.icon) setIcon(db, 'icon', ds.icon); db.schema = schema; db._ds = dsId; db.views = db.views || [];
+    db.kind = 'db'; db.title = rtPlain(ds.title) || db.title || 'Sem título'; if (!db.icon) setIcon(db, 'icon', ds.icon, 'di:' + dbId); db.schema = schema; db._ds = dsId; db.views = [];
     if (ds.database_parent && ds.database_parent.page_id) db._anc = nid(ds.database_parent.page_id);
-    pages.set(dbId, db);
-    if (!wantId) srcNeeded.push(dbId);
     // visualizações
     try {
       let vs = await NApi.all('GET', 'views?data_source_id=' + dsId); tick();
@@ -424,18 +459,22 @@ async function importFromNotionApi(roots, { log = () => { }, progress = () => { 
       const id = nid(r.id); if (!id) continue;
       const row = pages.get(id) || { id, parent: dbId, kind: 'page', props: {}, blocks: [] };
       row.parent = dbId; row.order = n++; row.createdAt = Date.parse(r.created_time) || Date.now(); row.updatedAt = Date.parse(r.last_edited_time) || Date.now();
-      setIcon(row, 'icon', r.icon); setCover(row, r.cover);
-      const ctx = { userName, file: (obj, key, url, name) => { obj[key] = ''; fileJobs.push({ obj, key, url, name }); } };
+      setIcon(row, 'icon', r.icon, 'pi:' + id); setCover(row, r.cover, 'pc:' + id);
+      const ctx = { userName, file: (obj, key, url, name, src) => mark(obj, key, url, name, src), fileSrc: null };
       for (const p of schema) {
         const v = r.properties && (Object.values(r.properties).find(x => x.id === p._nid) || r.properties[p.name]);
         if (p.type === 'title') { row.title = napiVal(p, v, ctx) || ''; continue; }
         if (p.type === 'created_time' || p.type === 'edited_time') continue;
+        ctx.fileSrc = (i) => 'p:' + id + ':' + (v && v.id) + ':' + i;
         let val = napiVal(p, v, ctx);
-        if (p.type === 'relation' && v && v.has_more) { try { const all = await NApi.all('GET', 'pages/' + r.id + '/properties/' + encodeURIComponent(v.id)); val = all.map(x => nid((x.relation || {}).id)).filter(Boolean); } catch (e) { } }
+        if (p.type === 'relation' && v && v.has_more) { try { const all = await NApi.all('GET', 'pages/' + r.id + '/properties/' + encodeURIComponent(v.id)); tick(); val = all.map(x => nid((x.relation || {}).id)).filter(Boolean); } catch (e) { } }
         if (val !== undefined && !(Array.isArray(val) && !val.length)) row.props[p.id] = val;
       }
       pages.set(id, row); seenRows.push(row);
     }
+    pages.set(dbId, db);
+    dbByDs.set(dsId, dbId);
+    if (!wantId) srcNeeded.push(dbId);
     log(db.title + ': ' + n + (n === 1 ? ' item' : ' itens'));
     for (const p of schema) if (p.type === 'unique_id') p.next = 1 + Math.max(0, ...seenRows.map(r => +(r.props[p.id]) || 0));
     // modelos
@@ -446,43 +485,87 @@ async function importFromNotionApi(roots, { log = () => { }, progress = () => { 
         try {
           const p = await NApi.req('GET', 'pages/' + id); tick();
           const rec = { id, parent: dbId, kind: 'page', template: true, title: tpl.name || napiTitle(p) || 'Modelo', tplTitle: napiTitle(p), props: {}, createdAt: Date.now(), order: Date.now() };
-          setIcon(rec, 'icon', p.icon); setCover(rec, p.cover);
-          rec.blocks = await napiBlocks(await childrenOf(id), ctxFor([]));
+          setIcon(rec, 'icon', p.icon, 'pi:' + id); setCover(rec, p.cover, 'pc:' + id);
+          rec.blocks = await napiBlocks(await childrenOf(id), ctxFor([], id));
           for (const p2 of schema) { if (p2.type === 'title') continue; const v = Object.values(p.properties || {}).find(x => x.id === p2._nid); const val = napiVal(p2, v, { userName, file: () => { } }); if (val !== undefined && !(Array.isArray(val) && !val.length)) rec.props[p2.id] = val; }
           if (tpl.is_default) { for (const v of db.views) v.defaultTemplate = id; }
           pages.set(id, rec);
         } catch (e) { }
       }
     } catch (e) { report.noTemplates = true; }
-    // conteúdo dos itens
+    // conteúdo dos itens vira tarefa na fila (assim dá para salvar o progresso no meio)
     const lim = job && job.lite ? 0 : rowContentLimit;
-    const todo = seenRows.slice(0, lim);
-    if (todo.length) log('Lendo o conteúdo de ' + todo.length + ' páginas de ' + db.title + '…');
-    await pool(todo, 3, async (row) => {
-      try {
-        const kids = [];
-        row.blocks = await napiBlocks(await childrenOf(row.id), ctxFor(kids, row.id));
-        if (children) for (const k of kids) queue.push({ id: k.id, parent: row.id, kind: k.kind, title: k.info && k.info.title, fromBlock: true });
-      } catch (e) { if (e.status === 401 || e.code === 'network') throw e; }
-    });
+    let queued = 0, skipped = 0;
+    for (const row of seenRows.slice(0, lim)) {
+      if (skipRowContent && skipRowContent(row.id)) { skipped++; continue; }
+      queue.push({ id: row.id, kind: 'rows', parent: dbId }); queued++;
+    }
+    report.skippedRows += skipped;
+    if (skipped) log(`${db.title}: o conteúdo de ${skipped} item(ns) vem do export (sem gastar consultas).`);
     if (seenRows.length > lim && lim > 0) log('As outras ' + (seenRows.length - lim) + ' páginas de ' + db.title + ' vieram só com as propriedades.');
     // bancos relacionados
     for (const p of schema) if (p.type === 'relation' && p._ds && !dbByDs.has(p._ds)) queue.push({ id: p._ds, kind: 'ds', lite: true });
     return dbId;
   }
+  async function runJob(job) {
+    try {
+      if (job.kind === 'ds') await ensureDs(job.id, null, job);
+      else if (job.kind === 'rows') await doRowContent(job);
+      else if (job.kind === 'database') await doDatabase(job);
+      else await doPage(job);
+    } catch (e) {
+      if (e.status === 401 || e.code === 'network' || e.code === 'origin') throw e;
+      const m = napiErr(e);
+      if (job.kind === 'database' && (e.status === 404 || e.status === 400) && job.fromBlock) { report.linked++; if (job.parent) missPages.add(job.parent); const holder = job.parent && pages.get(job.parent); if (holder) holder.blocks = holder.blocks.filter(b => b.pageId !== job.id); }
+      else { log('⚠ ' + (job.title || job.id) + ': ' + m); report.errors.push((job.title || 'Sem título') + ': ' + m); }
+    }
+  }
+  // fila com três trabalhadores (o limite do Notion é a média de 3 consultas por segundo)
+  if (!R) for (const r of roots) queue.push({ id: nid(r.id), parent: into, kind: r.type === 'database' ? 'database' : 'page', root: true });
+  let active = 0, pausing = false, lastCk = Date.now(), fatal = null; const inflight = new Set();
+  const snapshot = () => ({
+    pages: [...pages.values()], dbByDs: [...dbByDs], dbInfo: [...dbInfo], queue: queue.slice(), seen: [...seen], users: [...users], srcNeeded: srcNeeded.slice(),
+    report: Object.assign({}, report, { miss: [...report.miss] }), missPages: [...missPages], done, startedAt
+  });
+  async function saveCk() {
+    if (!checkpoint) return;
+    pausing = true; while (active) await bgSleep(100);
+    try { await ImportCkpt.save(Object.assign({}, checkpoint.meta, { state: snapshot(), done, queued: queue.length })); } catch (e) { console.warn('checkpoint', e); }
+    lastCk = Date.now(); pausing = false;
+  }
+  const report2 = () => {
+    const now = Date.now(); while (callTimes.length && now - callTimes[0] > 60000) callTimes.shift();
+    const rate = callTimes.length / Math.min(60, Math.max(1, (now - startedAt) / 1000));
+    const per = done ? Math.max(1, NApi.calls / Math.max(1, done)) : 2;
+    const eta = rate > 0.2 && done >= 3 ? Math.round(queue.length * per / rate / 60) : null;
+    status({ done, queued: queue.length + active, rate, eta, pages: pages.size });
+  };
+  const timerOn = setInterval(report2, 2000);
+  async function worker() {
+    for (; ;) {
+      if (fatal) return;
+      if (pausing) { await bgSleep(150); continue; }
+      const job = queue.shift();
+      if (!job) { if (!active) return; await bgSleep(150); continue; }
+      const key = job.kind + job.id;
+      if (!job.id || seen.has(key)) continue;
+      seen.add(key); active++; inflight.add(job);
+      try { await runJob(job); done++; }
+      catch (e) { fatal = fatal || e; seen.delete(key); queue.unshift(job); }
+      finally { active--; inflight.delete(job); }
+      if (checkpoint && Date.now() - lastCk > 45000 && !pausing && !fatal) saveCk();
+    }
+  }
+  try { await Promise.all([worker(), worker(), worker()]); }
+  finally { clearInterval(timerOn); }
+  if (fatal) { await saveCk(); const e = fatal; e.resumable = !!checkpoint; throw e; }
+  if (checkpoint) await saveCk();
+  report2();
   // bancos só citados por relações
   const relQ = []; for (const db of [...pages.values()].filter(p => p.kind === 'db')) for (const p of db.schema) if (p.type === 'relation' && p._ds && !dbByDs.has(p._ds)) relQ.push(p._ds);
   for (const ds of [...new Set(relQ)]) { try { await ensureDs(ds, null, { lite: true }); } catch (e) { report.errors.push('Banco relacionado: ' + napiErr(e)); } }
-  // arquivos (as URLs do Notion expiram em 1 hora, então baixamos já)
-  if (files && fileJobs.length && Caps.assets) {
-    log('Baixando ' + fileJobs.length + ' arquivos e imagens…');
-    let k = 0;
-    await pool(fileJobs, 3, async (j) => {
-      try { const blob = await NApi.file(j.url); const name = j.name || 'arquivo'; j.obj[j.key] = await uploadFile(new File([blob], name, { type: blob.type || '' })); }
-      catch (e) { report.filesFailed++; if (j.icon) j.obj[j.key] = 'u:' + j.url; }
-      if (++k % 20 === 0) log('… ' + k + ' de ' + fileJobs.length);
-    });
-  } else if (fileJobs.length) report.filesSkipped = fileJobs.length;
+  if (files === true) { const r = await downloadNotionFiles([...pages.values()], { log }); report.filesFailed += r.failed; }
+  else if (!files) stripNotionFileMarks([...pages.values()]);
   // ligações finais
   const all = [...pages.values()];
   const fixBlocks = (bs) => { for (const b of bs || []) { if (b.type === 'columns') for (const c of b.cols || []) fixBlocks(c.blocks); if (b.type === 'tabs') for (const t of b.tabs || []) fixBlocks(t.blocks); if (b.type === 'synced') fixBlocks(b.blocks); if (b.type === 'db' && b.nref) { const inf = dbInfo.get(b.nref); if (inf && !inf.inline) b.type = 'page'; if (!pages.has(b.pageId)) b.missing = true; delete b.nref; } } };
@@ -518,6 +601,42 @@ async function importFromNotionApi(roots, { log = () => { }, progress = () => { 
   out.report = apiReport(report);
   out.missPages = missPages; out.rawReport = report;
   return out;
+}
+function notionFileJobs(pages) {
+  const jobs = []; const seen = new Set();
+  const walk = (o) => {
+    if (!o || typeof o !== 'object' || seen.has(o)) return; seen.add(o);
+    if (o._nf) for (const [key, m] of Object.entries(o._nf)) { const cur = o[key]; if (cur === '' || cur == null || (typeof cur === 'string' && cur.startsWith('u:') && /amazonaws|notion-static|secure\.notion|notionusercontent|file\.notion/.test(cur))) jobs.push({ obj: o, key, m }); }
+    for (const [k, v] of Object.entries(o)) if (k !== '_nf' && v && typeof v === 'object') walk(v);
+  };
+  for (const p of pages) walk(p);
+  return jobs;
+}
+function stripNotionFileMarks(pages) { const seen = new Set(); const walk = (o) => { if (!o || typeof o !== 'object' || seen.has(o)) return; seen.add(o); if (o._nf) { for (const [k, m] of Object.entries(o._nf)) if (o[k] === '' && k === 'icon') o[k] = 'u:' + m.u; delete o._nf; } for (const v of Object.values(o)) if (v && typeof v === 'object') walk(v); }; for (const p of pages) walk(p); }
+async function freshNotionUrl(src) {
+  const [kind, id, a, b] = String(src || '').split(':');
+  const fu = (f) => f && ((f.file && f.file.url) || (f.custom_emoji && f.custom_emoji.url) || (f.external && f.external.url));
+  if (kind === 'b') { const blk = await NApi.req('GET', 'blocks/' + id); const d = blk[blk.type] || {}; return fu(d) || fu(d.icon); }
+  if (kind === 'pi' || kind === 'pc') { const p = await NApi.req('GET', 'pages/' + id); return fu(kind === 'pi' ? p.icon : p.cover); }
+  if (kind === 'di' || kind === 'dc') { const d = await NApi.req('GET', 'databases/' + id); return fu(kind === 'di' ? d.icon : d.cover); }
+  if (kind === 'p') { const j = await NApi.req('GET', 'pages/' + id + '/properties/' + a); const list = j.files || (j.results || []).flatMap(x => x.files || []); return fu(list[+b]); }
+  return null;
+}
+async function downloadNotionFiles(pages, { log = () => { } } = {}) {
+  const jobs = notionFileJobs(pages); let failed = 0, k = 0;
+  if (jobs.length && Caps.assets) {
+    log('Baixando ' + jobs.length + ' arquivos e imagens do Notion…');
+    await pool(jobs, 3, async (j) => {
+      let url = j.m.u, blob = null;
+      try { blob = await NApi.file(url); }
+      catch (e) { try { url = await freshNotionUrl(j.m.s); if (url) blob = await NApi.file(url); } catch (e2) { } }
+      if (blob) { try { j.obj[j.key] = await uploadFile(new File([blob], j.m.n || 'arquivo', { type: blob.type || '' })); } catch (e) { failed++; } }
+      else failed++;
+      if (++k % 25 === 0) log('… ' + k + ' de ' + jobs.length);
+    });
+  } else failed = jobs.length;
+  stripNotionFileMarks(pages);
+  return { failed, total: jobs.length };
 }
 function apiReport(r) {
   const lines = [];

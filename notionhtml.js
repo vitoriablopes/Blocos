@@ -32,6 +32,8 @@ async function importNotionHtml(entries, { log = () => { }, progress = () => { }
     const aid = nid(art.getAttribute('id') || '');
     const id = aid || hexOf(key) || uid();
     const it = { key, path: p, doc, art, id, title: ((art.querySelector('.page-title') || doc.querySelector('title') || {}).textContent || stripId(baseOf(key))).trim() };
+    // para não estourar a memória em exports grandes, só guardamos o documento de quem tem banco de dados; o resto é lido de novo na hora de converter
+    if (!art.querySelector('.collection-content')) { it.doc = null; it.art = null; }
     items.set(key, it); byHex.set(id, it);
     if (++k % 25 === 0) { log(`Lendo… ${k} de ${paths.length}`); progress('read', k, paths.length); }
   }
@@ -228,6 +230,7 @@ async function importNotionHtml(entries, { log = () => { }, progress = () => { }
   let ord = Date.now();
   // 1) bancos de página inteira (o arquivo é só a tabela)
   for (const it of items.values()) {
+    if (!it.art) continue;
     const body = it.art.querySelector('.page-body');
     const coll = it.art.querySelector(':scope > table.collection-content, :scope > .collection-content, :scope > .page-body > table.collection-content, :scope > .page-body > .collection-content');
     const bodyBlocks = body ? [...body.children].filter(c => !/collection-content/.test(c.className)) : [];
@@ -235,7 +238,7 @@ async function importNotionHtml(entries, { log = () => { }, progress = () => { }
   }
   // 1b) bancos dentro de páginas (criados antes, para os itens saberem de quem são)
   for (const it of items.values()) {
-    if (it.isDb) continue; it.inlineDbs = new Map();
+    if (it.isDb) continue; it.inlineDbs = new Map(); if (!it.art) continue;
     const body = it.art.querySelector('.page-body'); if (!body) continue;
     for (const el of body.querySelectorAll('.collection-content')) {
       if (el.parentElement && el.parentElement.closest('.collection-content')) continue;
@@ -252,6 +255,7 @@ async function importNotionHtml(entries, { log = () => { }, progress = () => { }
   let done = 0;
   for (const it of items.values()) {
     if (it.isDb) continue;
+    if (!it.art) { it.doc = parser.parseFromString(await entries.get(it.path).text(), 'text/html'); it.art = it.doc.querySelector('article') || it.doc.body; }
     const parentDb = it.parentItem && it.parentItem.isDb ? dbOf(it.parentItem) : (it.rowOf ? dbs.get(it.rowOf) : null);
     const rec = parentDb && parentDb.rows.get(it.id) || { id: it.id, kind: 'page', props: {}, blocks: [], createdAt: Date.now() };
     rec.title = it.title; rec.order = rec.order != null ? rec.order : ord++;
@@ -279,12 +283,13 @@ async function importNotionHtml(entries, { log = () => { }, progress = () => { }
     // comentários
     const cEls = [...ctx.commentEls, ...it.art.querySelectorAll(':scope > header [class*="comment"], :scope > header [class*="discussion"]')];
     for (const ce of new Set(cEls)) readComments(ce, rec);
-    if (/class="[^"]*(comment|discussion)/i.test(it.doc.documentElement.innerHTML)) report.commentHints++;
+    if (!report.commentHints && it.art.querySelector('[class*="comment"],[class*="discussion"]')) report.commentHints++;
     // páginas filhas: vínculos para dentro viram blocos de página
     for (const b of rec.blocks) if (b.type === 'link' && b.nkey) { const tgt = items.get(b.nkey); if (tgt && tgt.parentItem === it) b.type = 'page'; delete b.nkey; }
     walkBlocks(rec.blocks, b => { delete b.nkey; });
     out.set(rec.id, rec);
     if (parentDb) parentDb.rows.set(rec.id, rec);
+    if (!dbs.has(it.id) && !(it.inlineDbs && it.inlineDbs.size)) { it.doc = null; it.art = null; }
     if (++done % 25 === 0) { log(`Convertendo… ${done}`); progress('conv', done, items.size); }
   }
   function readComments(el, rec) {
@@ -415,6 +420,10 @@ async function mergeNotionSources(apiPages, zipPages, { log = () => { } } = {}) 
   const out = apiPages.slice();
   const st = { added: 0, content: 0, comments: 0, blocks: 0, media: 0, icons: 0, settings: 0, linked: 0 };
   const zById = new Map(zipPages.map(p => [p.id, p]));
+  const pend = zipPages.pendingUploads || [];
+  const pendOf = (obj, key) => pend.find(u => u.obj === obj && u.key === key);
+  const extra = [];
+  const take = (a, z, key) => { const u = pendOf(z, key); if (u) { a[key] = ''; extra.push({ obj: a, key, entry: u.entry, name: u.name }); return true; } if (z[key]) { a[key] = z[key]; return true; } return false; };
   // bancos vinculados: no export aparecem como tabela com itens de outro banco
   const zRowsOf = new Map(); for (const z of zipPages) if (z.parent) { if (!zRowsOf.has(z.parent)) zRowsOf.set(z.parent, []); zRowsOf.get(z.parent).push(z); }
   const linkTo = new Map();
@@ -433,8 +442,8 @@ async function mergeNotionSources(apiPages, zipPages, { log = () => { } } = {}) 
     // configurações da página
     for (const k of ['font', 'full', 'small']) if (z[k] && !a[k]) { a[k] = z[k]; st.settings++; }
     // ícone e capa que não vieram
-    if ((!a.icon || /^u:/.test(a.icon)) && z.icon) { a.icon = z.icon; st.icons++; }
-    if (!a.cover && z.cover) { a.cover = z.cover; st.icons++; }
+    if ((!a.icon || /^u:/.test(a.icon)) && take(a, z, 'icon')) st.icons++;
+    if (!a.cover && take(a, z, 'cover')) st.icons++;
     // conteúdo
     relink(z.blocks);
     if ((!a.blocks || !a.blocks.length) && z.blocks && z.blocks.length) { a.blocks = z.blocks; st.content++; }
@@ -469,12 +478,11 @@ async function mergeNotionSources(apiPages, zipPages, { log = () => { } } = {}) 
     }
   }
   // envia só os arquivos do export que de fato ficaram em uso
-  const pend = zipPages.pendingUploads || [];
   if (pend.length) {
     const used = new Set(); const seen = new Set();
     const mark = (o) => { if (!o || typeof o !== 'object' || seen.has(o)) return; seen.add(o); used.add(o); for (const v of Object.values(o)) mark(v); };
     for (const p of out) mark(p);
-    const todo = pend.filter(u => used.has(u.obj));
+    const todo = pend.filter(u => used.has(u.obj)).concat(extra);
     for (const p of out) walkBlocks(p.blocks, b => { if (b._from) { const u = pend.find(x => x.obj === b._from); if (u) todo.push({ obj: b, key: 'url', entry: u.entry, name: u.name }); delete b._from; } });
     if (todo.length && Caps.assets) {
       log(`Enviando ${todo.length} imagens e arquivos do export…`);

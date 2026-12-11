@@ -1,5 +1,5 @@
 /* Bloco: guarda o app para abrir sem internet. Os dados ficam no IndexedDB e no Drive, nunca aqui. */
-const VERSION = 'bloco-v3';
+const VERSION = 'bloco-v4';
 const SHELL = ['./', 'index.html', 'style.css', 'config.js', 'core.js', 'icons.js', 'editor.js', 'formula.js', 'props.js', 'views.js', 'extras.js', 'more.js', 'notion.js', 'notionapi.js', 'notionhtml.js', 'io.js', 'hosted.js', 'app.js', 'manifest.webmanifest', 'icon-192.png', 'icon-512.png'];
 self.addEventListener('install', e => { e.waitUntil(caches.open(VERSION).then(c => c.addAll(SHELL)).then(() => self.skipWaiting())); });
 self.addEventListener('activate', e => { e.waitUntil(caches.keys().then(ks => Promise.all(ks.filter(k => k !== VERSION).map(k => caches.delete(k)))).then(() => self.clients.claim())); });
