@@ -6,5 +6,5 @@ window.BLOCO_CONFIG = {
   googleClientId: '800916447128-3nscvpntur6g8nu2brghr02haj7c495m.apps.googleusercontent.com',
   // Endereço do seu Worker da Cloudflare (ex.: https://bloco.seu-nome.workers.dev)
   // Usado para importar pela API do Notion e para manter o login sem pedir de novo a cada hora.
-  worker: ''
+  worker: 'https://bloco.biaferreira310.workers.dev'
 };
