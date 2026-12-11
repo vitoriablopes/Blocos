@@ -216,7 +216,8 @@ async function readImport(files, log) {
     zip.forEach((path, f) => { if (!f.dir) list.push([path, f]); });
     for (const [path, f] of list) {
       if (/(^|\/)(__MACOSX|\.DS_Store)/.test(path)) continue;
-      if (/\.zip$/i.test(path)) { log('Abrindo ' + baseOf(path)); await addZip(await f.async('uint8array'), prefix + path.replace(/\.zip$/i, '') + '/'); }
+      // exports grandes do Notion vêm em partes (.zip dentro do .zip); as partes compartilham as mesmas pastas, então juntamos tudo no mesmo lugar
+      if (/\.zip$/i.test(path)) { log('Abrindo ' + baseOf(path)); await addZip(await f.async('uint8array'), prefix); }
       else entries.set(prefix + path, { path: prefix + path, text: () => f.async('string'), blob: () => f.async('blob') });
     }
   };

@@ -292,6 +292,11 @@ async function importNotionHtml(entries, { log = () => { }, progress = () => { }
     if (!dbs.has(it.id) && !(it.inlineDbs && it.inlineDbs.size)) { it.doc = null; it.art = null; }
     if (++done % 25 === 0) { log(`Convertendo… ${done}`); progress('conv', done, items.size); }
   }
+  // páginas sem pasta-mãe: se alguma página aponta para ela como subpágina, ela mora lá
+  { const linkedFrom = new Map();
+    for (const rec of out.values()) walkBlocks(rec.blocks, b => { if ((b.type === 'link' || b.type === 'page') && b.pageId && b.pageId !== rec.id && !linkedFrom.has(b.pageId)) linkedFrom.set(b.pageId, { rec, b }); });
+    const isAnc = (a, id) => { for (let x = out.get(a), i = 0; x && i < 200; x = out.get(x.parent), i++) if (x.id === id) return true; return false; };
+    for (const rec of out.values()) { if (rec.parent) continue; const l = linkedFrom.get(rec.id); if (l && !isAnc(l.rec.id, rec.id)) { rec.parent = l.rec.id; l.b.type = 'page'; } } }
   function readComments(el, rec) {
     const items2 = el.querySelectorAll('[class*="comment"]:not([class*="comments"])');
     const list = items2.length ? [...items2] : [el];

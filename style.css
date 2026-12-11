@@ -828,3 +828,7 @@ body.resizing{cursor:col-resize;user-select:none}
 .istep-n{width:20px;height:20px;border-radius:50%;background:var(--ink);color:var(--bg);display:grid;place-items:center;font-size:12px;font-weight:600;flex:none}
 .modal .row{display:flex;align-items:center;flex-wrap:wrap;gap:6px}
 .istatus{font-size:13px;color:var(--mut);margin:6px 0 2px;font-variant-numeric:lining-nums tabular-nums}
+.iawake{font-size:13px;border-radius:6px;padding:6px 10px;margin:8px 0 4px}
+.iawake.ok{background:var(--side);color:var(--ink)}
+.iawake.warn{background:#fbecdd;color:#7a4a17}
+.iscope{display:flex;flex-direction:column;gap:2px;padding:4px 0 6px}

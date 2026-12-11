@@ -263,12 +263,24 @@ function openSearch() {
 
 /* ---------- importação ---------- */
 function keepAwake(ui) {
-  let lock = null, warned = false;
-  const get = async () => { try { if ('wakeLock' in navigator && document.visibilityState === 'visible') lock = await navigator.wakeLock.request('screen'); } catch (e) { } };
-  const vis = () => { if (document.visibilityState === 'visible') get(); else if (!warned) { warned = true; ui.log('A aba saiu da frente: a importação continua, só não deixe o computador dormir nem feche esta aba.'); } };
+  // mantém a tela (e o computador) acordados enquanto importa
+  let lock = null, on = true, warned = false;
+  const chip = h('div', { class: 'iawake', role: 'status' });
+  const show = (ok, msg) => { chip.className = 'iawake ' + (ok ? 'ok' : 'warn'); chip.textContent = msg; if (!chip.isConnected && ui.bar && ui.bar.parentNode) ui.bar.parentNode.insertBefore(chip, ui.bar); };
+  const get = async () => {
+    if (!on) return;
+    if (!('wakeLock' in navigator)) { show(false, 'Este navegador não deixa o site manter a tela acesa. Use o Chrome ou o Edge, ou desative o desligamento da tela até a importação terminar.'); return; }
+    if (document.visibilityState !== 'visible') return;
+    try {
+      lock = await navigator.wakeLock.request('screen');
+      show(true, '☀ Tela acesa até a importação terminar. Deixe esta aba aberta.');
+      lock.addEventListener('release', () => { lock = null; if (on && document.visibilityState === 'visible') setTimeout(get, 500); else if (on) show(false, 'Outra aba está na frente: a tela pode apagar. Volte para esta aba para mantê-la acesa.'); });
+    } catch (e) { show(false, 'Não consegui manter a tela acesa (' + (e.message || e.name) + '). Se puder, desative o desligamento da tela até terminar.'); }
+  };
+  const vis = () => { if (document.visibilityState === 'visible') get(); else if (!warned) { warned = true; ui.log('A aba saiu da frente: a importação continua, mas a tela só fica acesa com esta aba à vista.'); } };
   const bye = (e) => { e.preventDefault(); e.returnValue = ''; };
   get(); document.addEventListener('visibilitychange', vis); window.addEventListener('beforeunload', bye);
-  return () => { document.removeEventListener('visibilitychange', vis); window.removeEventListener('beforeunload', bye); try { if (lock) lock.release(); } catch (e) { } };
+  return () => { on = false; chip.remove(); document.removeEventListener('visibilitychange', vis); window.removeEventListener('beforeunload', bye); try { if (lock) lock.release(); } catch (e) { } };
 }
 function importReportNode(rep, onDone) {
   const box = h('div', { class: 'irep' });
@@ -392,10 +404,19 @@ function openImport(tab) {
         } catch (e) { list.innerHTML = ''; list.append(h('div', { class: 'ierr', text: hosted ? napiErr(e) : nErr(e) })); }
       }, 350);
       q.addEventListener('input', search);
-      if (hosted) { pane.append(h('label', { class: 'mi', style: { padding: '6px 0' } }, everything, 'Tudo o que a integração alcança no Notion')); everything.addEventListener('change', () => { pickBox.hidden = everything.checked; upd(); }); pickBox.hidden = true; }
+      if (hosted) {
+        const rAll = h('input', { type: 'radio', name: 'iscope', checked: true }), rOne = h('input', { type: 'radio', name: 'iscope' });
+        const sync = () => { everything.checked = rAll.checked; pickBox.hidden = everything.checked; upd(); if (!everything.checked) setTimeout(() => q.focus(), 0); };
+        rAll.addEventListener('change', sync); rOne.addEventListener('change', sync);
+        everything.addEventListener('change', () => { rAll.checked = everything.checked; rOne.checked = !everything.checked; pickBox.hidden = everything.checked; upd(); });
+        pane.append(h('div', { class: 'iscope' },
+          h('label', { class: 'mi' }, rAll, h('span', null, h('b', { text: 'Tudo' }), ' — tudo o que a integração alcança')),
+          h('label', { class: 'mi' }, rOne, h('span', null, h('b', { text: 'Só algumas páginas' }), ' — cada uma vem com todas as subpáginas e bancos de dentro'))));
+        pickBox.hidden = true;
+      }
       pane.append(pickBox);
       // 2) export
-      pane.append(step('2', 'Enviar o export do Notion (.zip)'), h('p', { class: 'fine', text: 'No Notion: ⋯ → Exportar (ou Configurações → Geral → Exportar todo o conteúdo) · formato HTML · Incluir subpáginas e Criar pastas para subpáginas ligados · Incluir conteúdo: Tudo. Exporte as mesmas páginas que escolheu acima. Envie o .zip como veio.' }));
+      pane.append(step('2', 'Export do Notion (.zip) — opcional, recomendado'), h('p', { class: 'fine', text: 'A formatação, as subpáginas e os bancos vêm da conta do Notion. O export completa o que a API não entrega: comentários resolvidos, fonte e largura das páginas e alguns blocos (como botões). No Notion: ⋯ → Exportar (ou Configurações → Geral → Exportar todo o conteúdo) · formato HTML · Incluir subpáginas e Criar pastas para subpáginas ligados · Incluir conteúdo: Tudo. Exporte as mesmas páginas que escolheu acima e envie o .zip como veio.' }));
       let zipFiles = null;
       const drop = h('div', { class: 'drop', tabindex: '0', role: 'button' }, h('div', { style: { fontSize: '26px' }, text: '⇣' }), h('div', { class: 'dlbl', text: 'Arraste o .zip aqui ou clique para escolher' }));
       const setZip = (fs) => { if (!fs || !fs.length) return; zipFiles = [...fs]; $('.dlbl', drop).textContent = '✓ ' + zipFiles.map(f => f.name).join(', '); upd(); };
@@ -406,9 +427,11 @@ function openImport(tab) {
       drop.addEventListener('drop', e => { e.preventDefault(); drop.classList.remove('over'); setZip(e.dataTransfer.files); });
       pane.append(drop);
       const ir = intoRow(); if (ir) pane.append(ir);
+      const replaceOld = h('input', { type: 'checkbox', class: 'chk' }); replaceOld.checked = true;
+      pane.append(h('label', { class: 'mi', style: { padding: '6px 0' } }, replaceOld, 'Substituir importações anteriores do Notion (as páginas antigas que não vierem de novo vão para a lixeira)'));
       const go2 = h('button', { class: 'btn', text: 'Importar tudo', disabled: true });
       const why = h('span', { class: 'fine' });
-      let upd = function () { const sel = (hosted && everything.checked) || picked.size; go2.disabled = !(tokOk && sel && zipFiles); why.textContent = !tokOk ? 'Conecte o Notion' : !sel ? 'Escolha o que importar' : !zipFiles ? 'Envie o .zip' : ''; }
+      let upd = function () { const sel = (hosted && everything.checked) || picked.size; go2.disabled = !(tokOk && sel); why.textContent = !tokOk ? 'Conecte o Notion' : !sel ? 'Escolha a página' : !zipFiles ? 'Sem o .zip: comentários resolvidos e fonte das páginas não vêm' : ''; }
       const ui = progressUI(); ui.bar.hidden = true;
       pane.append(h('div', { class: 'row', style: { justifyContent: 'flex-end', gap: '10px', alignItems: 'center' } }, why, go2), ui.bar, ui.logEl);
       upd();
@@ -424,7 +447,7 @@ function openImport(tab) {
         pane.prepend(box);
       });
       const baseUpd = upd;
-      upd = function () { baseUpd(); if (resumeCk) { go2.disabled = !(tokOk && zipFiles); why.textContent = !tokOk ? 'Conecte o Notion' : !zipFiles ? 'Envie o .zip' : ''; } };
+      upd = function () { baseUpd(); if (resumeCk) { const needZip = !!resumeCk.zipName; go2.disabled = !(tokOk && (zipFiles || !needZip)); why.textContent = !tokOk ? 'Conecte o Notion' : needZip && !zipFiles ? 'Escolha de novo o .zip' : ''; } };
       go2.addEventListener('click', async () => {
         go2.disabled = true; ui.bar.hidden = false; drop.style.pointerEvents = 'none';
         const awake = keepAwake(ui);
@@ -438,23 +461,33 @@ function openImport(tab) {
           if (!roots.length) throw new Error(hosted ? 'A integração não alcança nenhuma página. No Notion, conecte-a às páginas (⋯ → Conexões).' : 'Escolha o que importar.');
           const into2 = ck ? ck.into : into;
           // 1) o export primeiro: é local e rápido, e diz o que a API não precisa buscar
-          ui.log('— Parte 1: export (.zip) —');
-          const entries = await readImport(zipFiles, ui.log);
-          const isHtml = [...entries.keys()].some(k => /\.html?$/i.test(k)) && ![...entries.keys()].some(k => /\.md$/i.test(k));
-          const zipPages = isHtml ? await importNotionHtml(entries, { log: ui.log, progress: (w, a, b) => ui.set(.2 * a / b), deferUploads: true, keepIds: true }) : await importNotion(zipFiles, { log: ui.log, progress: (w, a, b) => ui.set(.2 * a / b) });
-          if (!isHtml) ui.log('O .zip está em Markdown & CSV: comentários, cores e colunas do export não vêm. Para o máximo, exporte em HTML.');
-          const zipRows = new Set(zipPages.filter(p => p.kind !== 'db').map(p => p.id));
-          // 2) a conta do Notion, só com o que falta
-          ui.set(.2); ui.log('— Parte 2: conta do Notion —');
-          const meta = { mode: 'full', roots, into: into2, zipName: zipFiles.map(f => f.name).join(', '), startedAt: ck ? ck.startedAt : Date.now() };
+          let zipPages = [], isHtml = true;
+          if (zipFiles) {
+            ui.log('— Parte 1: export (.zip) —');
+            const entries = await readImport(zipFiles, ui.log);
+            isHtml = [...entries.keys()].some(k => /\.html?$/i.test(k)) && ![...entries.keys()].some(k => /\.md$/i.test(k));
+            zipPages = isHtml ? await importNotionHtml(entries, { log: ui.log, progress: (w, a, b) => ui.set(.2 * a / b), deferUploads: true, keepIds: true }) : await importNotion(zipFiles, { log: ui.log, progress: (w, a, b) => ui.set(.2 * a / b) });
+            if (!isHtml) ui.log('O .zip está em Markdown & CSV: comentários, cores e colunas do export não vêm. Para o máximo, exporte em HTML.');
+          }
+          ui.set(.2); ui.log('— Conta do Notion —');
+          const oneByOne = !(hosted && everything.checked) && !ck;
+          const meta = { mode: 'full', roots, into: into2, zipName: zipFiles ? zipFiles.map(f => f.name).join(', ') : '', startedAt: ck ? ck.startedAt : Date.now() };
           const apiPages = hosted
-            ? await importFromNotionApi(roots, { log: ui.log, progress: (c) => ui.set(.2 + Math.min(.45, c / (c + 400))), status: ui.status, into: into2, rowContentLimit: 100000, children: true, comments: false, files: 'defer', keepIds: true, skipRowContent: (id) => zipRows.has(id), checkpoint: { meta }, resume: ck })
+            ? await importFromNotionApi(roots, { log: ui.log, progress: (c) => ui.set(.2 + Math.min(.45, c / (c + 400))), status: ui.status, into: into2, rowContentLimit: 100000, children: true, comments: !zipFiles && oneByOne, files: 'defer', keepIds: true, checkpoint: { meta }, resume: ck })
             : await importFromNotionMcpFull(roots, { log: ui.log, progress: (c) => ui.set(.2 + Math.min(.45, c / (c + 60))), into: into2 });
-          // 3) juntar e 4) baixar só os arquivos que nenhum dos dois trouxe
-          ui.set(.66); ui.log('— Juntando —');
-          const merged = await mergeNotionSources(apiPages, zipPages, { log: ui.log });
-          if (hosted) { const fr = await downloadNotionFiles(merged, { log: ui.log }); if (fr.failed) merged.report.lines.push(`${fr.failed} arquivo(s) ou imagem(ns) não vieram nem pela API nem pelo export`); }
+          ui.set(.66);
+          let merged;
+          if (zipFiles) { ui.log('— Juntando com o export —'); merged = await mergeNotionSources(apiPages, zipPages, { log: ui.log }); }
+          else { merged = apiPages; for (const p of merged) { walkBlocks(p.blocks, b => { delete b.nid; }); } }
+          if (hosted) { const fr = await downloadNotionFiles(merged, { log: ui.log }); if (fr.failed) merged.report.lines.push(`${fr.failed} arquivo(s) ou imagem(ns) não puderam ser baixados`); }
           if (!isHtml) merged.report.lines.push('O export enviado estava em Markdown & CSV: comentários resolvidos, cores e colunas que a API não deu ficaram de fora');
+          const stamp = Date.now(); for (const p of merged) p.nimp = stamp;
+          if (replaceOld.checked) {
+            const fresh = new Set(merged.map(p => p.id));
+            const old = Store.all().filter(p => !p.trashed && !fresh.has(p.id) && (p.nimp || /^[0-9a-f]{32}$/.test(p.id) || p.title === 'Bancos relacionados (importados)'));
+            for (const p of old) { p.trashed = true; p.trashedAt = Date.now(); Store.touch(p); }
+            if (old.length) { ui.log(`${old.length} página(s) da importação anterior foram para a lixeira.`); merged.report.lines.unshift(`${old.length} página(s) da importação anterior foram para a lixeira (dá para restaurar por lá)`); }
+          }
           const roots2 = merged.filter(p => (p.parent || null) === (into2 || null) && !Store.get(p.id));
           if (into2 && Store.get(into2)) { const tgt = Store.get(into2); for (const r of roots2) if (!tgt.blocks.some(b => b.pageId === r.id)) tgt.blocks.push(newBlock(r.kind === 'db' ? 'db' : 'page', { pageId: r.id })); Store.touch(tgt); }
           const first = nid(roots[0].id);

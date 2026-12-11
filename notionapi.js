@@ -102,17 +102,32 @@ async function napiSearch(q) {
 }
 async function napiEverything() {
   const all = await NApi.all('POST', 'search', {});
+  const dsToDb = new Map();
+  for (const r of all) if (r.object === 'data_source' && r.parent && r.parent.database_id) dsToDb.set(nid(r.id), nid(r.parent.database_id));
   const ids = new Set(); const items = [];
   for (const r of all) {
     if (r.in_trash || r.archived) continue;
     const isDs = r.object === 'data_source' || r.object === 'database';
-    const id = nid(isDs && r.object === 'data_source' ? (r.parent && r.parent.database_id) || r.id : r.id);
+    const id = isDs ? (r.object === 'data_source' ? dsToDb.get(nid(r.id)) || nid(r.id) : nid(r.id)) : nid(r.id);
     if (!id || ids.has(id)) continue; ids.add(id);
     const par = r.object === 'data_source' ? (r.database_parent || {}) : (r.parent || {});
-    items.push({ id, type: isDs ? 'database' : 'page', title: isDs ? rtPlain(r.title) : napiTitle(r), parent: nid(par.page_id || par.database_id || par.data_source_id || par.block_id || '') });
+    let parent = null, kind = 'none';
+    if (par.page_id) { parent = nid(par.page_id); kind = 'page'; }
+    else if (par.data_source_id) { parent = dsToDb.get(nid(par.data_source_id)) || nid(par.data_source_id); kind = 'db'; }
+    else if (par.database_id) { parent = nid(par.database_id); kind = 'db'; }
+    else if (par.block_id) { parent = nid(par.block_id); kind = 'block'; }
+    items.push({ id, type: isDs ? 'database' : 'page', title: isDs ? rtPlain(r.title) : napiTitle(r), parent, kind });
   }
-  // raízes: o que não está dentro de outra coisa que também veio
-  return items.filter(x => !x.parent || !ids.has(x.parent));
+  // raízes: só o que está no topo do espaço ou dentro de algo que a integração não alcança.
+  // itens de banco vêm com o banco; páginas dentro de blocos (alternantes, colunas) aparecem
+  // quando a página-mãe for lida, então ficam por último, só para garantir.
+  const roots = [];
+  for (const x of items) {
+    if (x.kind === 'none') roots.push(x);
+    else if (x.kind === 'block') roots.push(Object.assign(x, { late: true }));
+    else if (!ids.has(x.parent)) roots.push(x);
+  }
+  return roots;
 }
 function rtPlain(arr) { return (arr || []).map(t => t.plain_text || (t.text && t.text.content) || '').join(''); }
 function napiTitle(page) { for (const v of Object.values(page.properties || {})) if (v && v.type === 'title') return rtPlain(v.title); return ''; }
@@ -405,6 +420,7 @@ async function importFromNotionApi(roots, opts = {}) {
     const kids = [];
     rec.blocks = await napiBlocks(await childrenOf(job.id), ctxFor(kids, job.id));
     rec.order = rec.order || (Date.now() + pages.size);
+    if (job.root && !pages.has(rec.id)) rec._root = true;
     pages.set(rec.id, rec);
     log('Página: ' + (rec.title || 'Sem título'));
     if (comments) { const ids = []; walkBlocks(rec.blocks, b => { if (b.nid) ids.push(b); }); try { await loadComments(rec, ids); } catch (e) { log('Comentários indisponíveis: ' + napiErr(e)); comments = false; } }
@@ -424,7 +440,7 @@ async function importFromNotionApi(roots, opts = {}) {
     for (const s of d.data_sources || []) {
       const dbId = await ensureDs(nid(s.id), first ? null : job.id, job);
       const db = pages.get(dbId);
-      if (!first) { first = dbId; db.title = title; setIcon(db, 'icon', d.icon, 'di:' + job.id); if (d.cover) setCover(db, d.cover, 'dc:' + job.id); if (job.parent !== undefined && !db._placed) { db.parent = job.parent; db._placed = true; } if (d.description && d.description.length) db.desc = rtHtml(d.description, { userName }); }
+      if (!first) { first = dbId; db.title = title; setIcon(db, 'icon', d.icon, 'di:' + job.id); if (d.cover) setCover(db, d.cover, 'dc:' + job.id); if (job.parent !== undefined && !db._placed) { db.parent = job.parent; db._placed = true; if (job.root) db._root = true; } if (d.description && d.description.length) db.desc = rtHtml(d.description, { userName }); }
       else { db.parent = first; const host = pages.get(first); if (host && !host.blocks.some(b => b.pageId === dbId)) host.blocks.push(newBlock('db', { pageId: dbId })); }
     }
     log('Banco de dados: ' + title);
@@ -521,10 +537,11 @@ async function importFromNotionApi(roots, opts = {}) {
     }
   }
   // fila com três trabalhadores (o limite do Notion é a média de 3 consultas por segundo)
-  if (!R) for (const r of roots) queue.push({ id: nid(r.id), parent: into, kind: r.type === 'database' ? 'database' : 'page', root: true });
+  const lateRoots = R ? (R.lateRoots || []) : [];
+  if (!R) for (const r of roots) (r.late ? lateRoots : queue).push({ id: nid(r.id), parent: into, kind: r.type === 'database' ? 'database' : 'page', root: true });
   let active = 0, pausing = false, lastCk = Date.now(), fatal = null; const inflight = new Set();
   const snapshot = () => ({
-    pages: [...pages.values()], dbByDs: [...dbByDs], dbInfo: [...dbInfo], queue: queue.slice(), seen: [...seen], users: [...users], srcNeeded: srcNeeded.slice(),
+    pages: [...pages.values()], dbByDs: [...dbByDs], dbInfo: [...dbInfo], queue: queue.slice(), seen: [...seen], users: [...users], srcNeeded: srcNeeded.slice(), lateRoots: lateRoots.slice(),
     report: Object.assign({}, report, { miss: [...report.miss] }), missPages: [...missPages], done, startedAt
   });
   async function saveCk() {
@@ -546,9 +563,14 @@ async function importFromNotionApi(roots, opts = {}) {
       if (fatal) return;
       if (pausing) { await bgSleep(150); continue; }
       const job = queue.shift();
-      if (!job) { if (!active) return; await bgSleep(150); continue; }
+      if (!job) { if (!active) { if (lateRoots.length) { queue.push(...lateRoots.splice(0)); continue; } return; } await bgSleep(150); continue; }
       const key = job.kind + job.id;
-      if (!job.id || seen.has(key)) continue;
+      if (!job.id) continue;
+      if (seen.has(key)) {
+        // já veio como raiz: agora sabemos onde ela mora
+        if (job.fromBlock && job.parent) { const rec = pages.get(job.id); if (rec && rec._root) { rec.parent = job.parent; delete rec._root; } }
+        continue;
+      }
       seen.add(key); active++; inflight.add(job);
       try { await runJob(job); done++; }
       catch (e) { fatal = fatal || e; seen.delete(key); queue.unshift(job); }
@@ -595,7 +617,7 @@ async function importFromNotionApi(roots, opts = {}) {
     if (!holder) { holder = { id: uid(), parent: into, kind: 'page', title: 'Bancos relacionados (importados)', icon: 'i:link_gray', blocks: [newBlock('text', { text: 'Bancos de dados que as relações apontam e que não estavam dentro das páginas importadas.' })], props: {}, createdAt: Date.now(), order: Date.now() + 1e6 }; pages.set(holder.id, holder); }
     db.parent = holder.id; holder.blocks.push(newBlock('db', { pageId: id }));
   }
-  for (const p of pages.values()) { delete p._anc; p.updatedAt = Math.max(p.updatedAt || 0, Date.now()); if (!p.blocks) p.blocks = []; if (!p.props) p.props = {}; if (p.kind === 'db') normalizeDb(p); }
+  for (const p of pages.values()) { delete p._anc; delete p._root; p.updatedAt = Math.max(p.updatedAt || 0, Date.now()); if (!p.blocks) p.blocks = []; if (!p.props) p.props = {}; if (p.kind === 'db') normalizeDb(p); }
   log(`Pronto para salvar: ${pages.size} páginas (${NApi.calls} consultas ao Notion).`);
   const out = [...pages.values()];
   out.report = apiReport(report);

@@ -60,7 +60,7 @@ function iconHtml(p) {
   if (p && p.icon) {
     const ic = p.icon;
     if (/^(n:|i:|\/?icons\/)/.test(ic)) { const r = parseIconRef(ic); return libIconSvg(r.lib ? r.name : resolveIconName(r.name), r.color); }
-    if (ic.startsWith('u:') && window.BLOCO_HOSTED && /^https:/.test(ic.slice(2)) && !/amazonaws\.com|secure\.notion-static/.test(ic)) return `<img class="iimg" src="${esc(ic.slice(2))}" alt="">`;
+    if (ic.startsWith('u:') && window.BLOCO_HOSTED && /^https:/.test(ic.slice(2)) && !/prod-files-secure|X-Amz-|secure\.notion-static|file\.notion\.so/.test(ic)) return `<img class="iimg" src="${esc(ic.slice(2))}" alt="">`;
     if (ic.startsWith('u:')) { const f = ic.slice(2).split('?')[0].split('/').pop() || ''; return libIconSvg(guessIconFor(decodeURIComponent(f), p.title || ''), 'gray').replace('class="licon"', 'class="licon guessed"'); }
     if (isAssetUrl(ic)) return `<img class="iimg" src="${esc(ic)}" alt="">`;
     return esc(ic);
