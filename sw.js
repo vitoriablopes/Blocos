@@ -1,5 +1,5 @@
 /* Bloco: guarda o app para abrir sem internet. Os dados ficam no IndexedDB e no Drive, nunca aqui. */
-const VERSION = 'bloco-v5';
+const VERSION = 'bloco-v6';
 const SHELL = ['./', 'index.html', 'style.css', 'config.js', 'core.js', 'icons.js', 'editor.js', 'formula.js', 'props.js', 'views.js', 'extras.js', 'more.js', 'notion.js', 'notionapi.js', 'notionhtml.js', 'io.js', 'hosted.js', 'app.js', 'manifest.webmanifest', 'icon-192.png', 'icon-512.png'];
 self.addEventListener('install', e => { e.waitUntil(caches.open(VERSION).then(c => c.addAll(SHELL)).then(() => self.skipWaiting())); });
 self.addEventListener('activate', e => { e.waitUntil(caches.keys().then(ks => Promise.all(ks.filter(k => k !== VERSION).map(k => caches.delete(k)))).then(() => self.clients.claim())); });
@@ -10,9 +10,11 @@ self.addEventListener('fetch', e => {
   const lib = /^(cdnjs\.cloudflare\.com|fonts\.googleapis\.com|fonts\.gstatic\.com)$/.test(u.hostname);
   if (!same && !lib) return;               // Google, Drive, Notion: sempre direto
   if (same && /\/_blob\//.test(u.pathname)) return;
-  // app: rede primeiro (para pegar atualizações), cópia guardada sem internet
+  // app: abre na hora com a cópia guardada e atualiza por trás (a versão nova vale na próxima abertura)
   if (same) {
-    e.respondWith(fetch(r).then(res => { if (res.ok) { const cp = res.clone(); caches.open(VERSION).then(c => c.put(r, cp)); } return res; }).catch(() => caches.match(r, { ignoreSearch: true }).then(m => m || caches.match('index.html'))));
+    const net = fetch(r).then(res => { if (res.ok) { const cp = res.clone(); caches.open(VERSION).then(c => c.put(r, cp)); } return res; });
+    e.respondWith(caches.match(r, { ignoreSearch: true }).then(m => m || net.catch(() => caches.match('index.html'))));
+    e.waitUntil(net.then(() => { }, () => { }));
     return;
   }
   // bibliotecas e fontes: cópia guardada primeiro

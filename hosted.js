@@ -139,44 +139,58 @@ const Hosted = (() => {
 
   /* ---------- fragmentos ---------- */
   function shardOf(id) { let h = 2166136261; for (let i = 0; i < id.length; i++) { h ^= id.charCodeAt(i); h = Math.imul(h, 16777619); } return (h >>> 0) % NSHARD; }
-  const shardName = (k) => 'shard-' + String(k).padStart(3, '0') + '.json';
+  // fragmentos compactados (gzip): o JSON das páginas encolhe ~8×, e baixar fica bem mais rápido
+  const GZ = typeof CompressionStream !== 'undefined' && typeof DecompressionStream !== 'undefined';
+  const shardBase = (k) => 'shard-' + String(k).padStart(3, '0');
+  const shardName = (k) => shardBase(k) + (GZ ? '.json.gz' : '.json');
+  const shardOldName = (k) => shardBase(k) + (GZ ? '.json' : '.json.gz');
+  const gzip = (str) => new Response(new Blob([str]).stream().pipeThrough(new CompressionStream('gzip'))).blob();
+  const gunzipJson = async (blob) => JSON.parse(await new Response(blob.stream().pipeThrough(new DecompressionStream('gzip'))).text());
   const busy = (id) => Store.timers.has(id) || Store.writing.has(id);
   function mergeIn(data, changed) {
+    const puts = [], dels = [];
     for (const [id, p] of Object.entries((data && data.pages) || {})) {
       if (!p || busy(id)) continue;
       if ((st.dead[id] || 0) >= (p.updatedAt || 0)) continue;
       const loc = Store.pages.get(id);
       if (loc && (loc.updatedAt || 0) >= (p.updatedAt || 0)) continue;
-      Store.pages.set(id, p); changed.add(id);
-      tx(cdb, 'pages', 'readwrite', s => s.put(p)).catch(() => { });
+      Store.pages.set(id, p); changed.add(id); puts.push(p);
     }
     for (const [id, ts] of Object.entries((data && data.dead) || {})) {
       if ((st.dead[id] || 0) < ts) st.dead[id] = ts;
       const loc = Store.pages.get(id);
-      if (loc && (loc.updatedAt || 0) <= ts && !busy(id)) { Store.pages.delete(id); changed.add(id); tx(cdb, 'pages', 'readwrite', s => s.delete(id)).catch(() => { }); }
+      if (loc && (loc.updatedAt || 0) <= ts && !busy(id)) { Store.pages.delete(id); changed.add(id); dels.push(id); }
     }
+    // uma gravação só por fragmento (antes era uma por página)
+    if (puts.length || dels.length) tx(cdb, 'pages', 'readwrite', s => { for (const p of puts) s.put(p); for (const id of dels) s.delete(id); }).catch(() => { });
   }
   function compose(k) {
     const pages = {}, dead = {}; const old = Date.now() - 120 * 864e5;
     for (const [id, p] of Store.pages) if (shardOf(id) === k) pages[id] = p;
     for (const [id, ts] of Object.entries(st.dead)) { if (ts < old) { delete st.dead[id]; continue; } if (shardOf(id) === k && !pages[id]) dead[id] = ts; }
-    return JSON.stringify({ v: 1, pages, dead });
+    const json = JSON.stringify({ v: 1, pages, dead });
+    return GZ ? gzip(json) : json;
   }
-  async function download(f) { return (await dfetch(`${DRIVE}/files/${f.id}?alt=media`)).json(); }
+  async function download(f) { const r = await dfetch(`${DRIVE}/files/${f.id}?alt=media`); return /\.gz$/.test(f.name) ? gunzipJson(await r.blob()) : r.json(); }
   async function pull() {
     if (!acct || !online) return;
     const files = await listShards();
     const todo = [...files.values()].filter(f => st.versions[f.name] !== f.version);
-    const changed = new Set();
-    let i = 0;
-    await pool(todo, 4, async (f) => {
+    let changed = new Set();
+    let i = 0; const first = !Store.loaded;
+    // primeira vez neste aparelho: as páginas vão aparecendo enquanto baixam
+    const flush = () => { if (!Store.loaded) { Store.loaded = true; Store.cacheOnly = false; Store.emit([], { initial: true, loaded: true }); } else if (changed.size) Store.emit([...changed], { remote: true, loaded: true }); changed = new Set(); };
+    let lastFlush = Date.now();
+    await pool(todo, 6, async (f) => {
       const data = await download(f);
       mergeIn(data, changed); st.versions[f.name] = f.version; st.fileIds[f.name] = f.id;
-      if (!Store.loaded && ++i % 8 === 0) setSync('ok', `Baixando do Drive… ${i}/${todo.length}`);
+      i++;
+      if (first) { setSync('ok', `Baixando do Drive… ${i} de ${todo.length}`); if (i === Math.min(6, todo.length) || Date.now() - lastFlush > 1500) { flush(); lastFlush = Date.now(); } }
     });
     for (const f of files.values()) st.fileIds[f.name] = f.id;
     saveMeta();
-    if (changed.size) Store.emit([...changed], { remote: true, loaded: true });
+    flush();
+    if (GZ) { let n = 0; for (const f of files.values()) if (!/\.gz$/.test(f.name)) { const k = +f.name.slice(6, 9); if (!isNaN(k)) { st.dirty.add(k); n++; } } if (n) { saveDirty(); schedulePush(4000); } }
   }
   async function push() {
     if (pushing) { pushAgain = true; return; }
@@ -191,9 +205,13 @@ const Hosted = (() => {
         try {
           if (f && st.versions[name] !== f.version) { mergeIn(await download(f), changed); st.versions[name] = f.version; }
           st.dirty.delete(k); saveDirty();
-          const body = compose(k);
-          const res = f ? await updateFile(f.id, body) : await createFile(name, body);
+          // fragmento no formato antigo: entra na mescla e depois é apagado
+          const old = files.get(shardOldName(k));
+          if (old && st.versions[old.name] !== old.version) { mergeIn(await download(old), changed); st.versions[old.name] = old.version; }
+          const body = await compose(k); const type = GZ ? 'application/gzip' : 'application/json';
+          const res = f ? await updateFile(f.id, body, type) : await createFile(name, body, type);
           st.fileIds[name] = res.id; st.versions[name] = res.version;
+          if (old) { try { await dfetch(`${DRIVE}/files/${old.id}`, { method: 'DELETE' }); } catch (e) { } delete st.versions[old.name]; delete st.fileIds[old.name]; files.delete(old.name); }
         } catch (e) { st.dirty.add(k); saveDirty(); throw e; }
       }
       saveMeta();
@@ -296,7 +314,7 @@ const Hosted = (() => {
       h('p', { class: 'lg-fine', text: 'Gratuito. Funciona sem internet e sincroniza quando a conexão volta. Você pode remover o acesso quando quiser em myaccount.google.com/permissions.' })
     ]);
     prepare().then(() => { btn.disabled = false; }).catch(e => { err.textContent = e.message; });
-    btn.addEventListener('click', () => signIn().catch(e => { err.textContent = /cancel|closed|popup/i.test(e.message || '') ? 'O login foi fechado antes de terminar. Tente de novo.' : (e.message || 'Não consegui entrar.'); }));
+    btn.addEventListener('click', () => signIn().catch(e => { err.textContent = e.code === 'again' ? e.message : /cancel|closed|popup/i.test(e.message || '') ? 'O login foi fechado antes de terminar. Tente de novo.' : (e.message || 'Não consegui entrar.'); }));
     local.addEventListener('click', () => { writeAcct({ mode: 'local' }); closeShell(); startLocalMode(); });
   }
   async function signIn() {
@@ -305,6 +323,13 @@ const Hosted = (() => {
       const code = await popupCode();
       const r = await wpost('/google/token', { code });
       setTok(r); refreshTok = r.refresh_token || '';
+      // o Google só entrega o acesso que dura na primeira autorização; se não veio, refaz uma vez
+      if (!refreshTok && !signIn.retried) {
+        signIn.retried = true;
+        try { await new Promise(res => google.accounts.oauth2.revoke(tok.access, () => res())); } catch (e) { }
+        tok = { access: '', exp: 0 };
+        throw Object.assign(new Error('Falta um passo: clique em “Entrar com Google” de novo e autorize, para o login não vencer a cada hora.'), { code: 'again' });
+      }
     } else await popupToken('consent');
     const info = await (await fetch('https://www.googleapis.com/oauth2/v3/userinfo', { headers: { Authorization: 'Bearer ' + tok.access } })).json();
     if (!info.sub) throw new Error('Não consegui ler sua conta Google.');
@@ -413,6 +438,7 @@ const Hosted = (() => {
     const btn = h('button', { class: 'sb-item', id: 'btnAccount' }, Store.mode === 'drive' || a.sub ? av : h('span', { class: 'ic', text: '☁' }), h('span', { class: 'acc-name', text: a.email || 'Entrar para sincronizar' }));
     btn.addEventListener('click', () => openMenu(btn, a.sub ? [
       { label: a.email, icon: '☁', disabled: true },
+      ...(!refresh && workerInfo && workerInfo.google ? [{ label: 'Manter conectado (não pedir login a cada hora)', icon: '🔑', onClick: () => { writeAcct(null); location.reload(); } }] : []),
       { label: 'Sincronizar agora', icon: '⟳', onClick: () => { if (!refresh && (!tok.access || Date.now() > tok.exp - 60000)) popupToken('').then(kick).catch(() => { }); else kick(); } },
       { label: 'Sair da conta', icon: '⎋', onClick: () => signOut(true) }
     ] : [
@@ -424,7 +450,11 @@ const Hosted = (() => {
   }
   function registerSW() {
     if (!('serviceWorker' in navigator) || !/^https:|^http:\/\/localhost/.test(location.href)) return;
-    navigator.serviceWorker.register('sw.js').catch(() => { });
+    navigator.serviceWorker.register('sw.js').then(reg => {
+      // versão nova do Bloco: avisa para recarregar
+      const offer = () => toast('Há uma versão nova do Bloco.', { ms: 15000, action: { label: 'Recarregar', fn: () => location.reload() } });
+      reg.addEventListener('updatefound', () => { const w = reg.installing; if (w) w.addEventListener('statechange', () => { if (w.state === 'activated' && navigator.serviceWorker.controller) offer(); }); });
+    }).catch(() => { });
     let deferred = null;
     window.addEventListener('beforeinstallprompt', (e) => {
       e.preventDefault(); deferred = e;
